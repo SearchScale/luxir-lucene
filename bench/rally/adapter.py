@@ -6,13 +6,45 @@ comparable geonames operations onto one Solr+Luxir core.
 """
 
 import argparse
+import datetime
+import http.client
 import json
+import multiprocessing
+import os
+import re
 import threading
 import time
+from concurrent.futures import ProcessPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
+
+try:
+    import orjson as _fastjson
+
+    def _json_loads(data):
+        try:
+            return _fastjson.loads(data)
+        except _fastjson.JSONDecodeError:
+            # orjson rejects unpaired surrogates. StackOverflow posts contain
+            # some; the stdlib accepts them, which is what the earlier runs used.
+            return json.loads(data)
+
+    def _json_dumps(obj):
+        try:
+            return _fastjson.dumps(obj)
+        except TypeError:
+            return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+except ImportError:
+    def _json_loads(data):
+        if isinstance(data, (bytes, bytearray)):
+            data = data.decode("utf-8")
+        return json.loads(data)
+
+    def _json_dumps(obj):
+        return json.dumps(obj, separators=(",", ":")).encode("utf-8")
 
 INFO = {
     "name": "rally-adapter",
@@ -27,7 +59,7 @@ INFO = {
     },
     "tagline": "You Know, for Search",
 }
-INFO_BODY = json.dumps(INFO).encode("utf-8")
+INFO_BODY = _json_dumps(INFO)
 HOP_BY_HOP = {
     "connection",
     "keep-alive",
@@ -57,62 +89,434 @@ TEXT_FIELDS = {
 
 
 def es_ok(payload):
-    body = json.dumps(payload).encode("utf-8")
-    return 200, {"Content-Type": "application/json"}, body
+    return 200, {"Content-Type": "application/json"}, _json_dumps(payload)
 
 
-def solr_doc(doc):
-    out = {"id": str(doc.get("geonameid", doc.get("id")))}
+# Elasticsearch range fields. A range query intersects the stored interval.
+RANGE_FIELDS = {"TRANGE", "MDTRANGE"}
+
+
+def _flatten(value, prefix, out):
+    if isinstance(value, dict):
+        keys = set(value)
+        if keys and keys <= {"gte", "lte", "gt", "lt"}:
+            for bound, bound_value in value.items():
+                out["%s_%s" % (prefix, bound)] = bound_value
+            return
+        if keys == {"lat", "lon"}:
+            out[prefix] = "%s,%s" % (value["lat"], value["lon"])
+            return
+        for key, child in value.items():
+            if child is None:
+                continue
+            child_prefix = "%s_%s" % (prefix, key) if prefix else key
+            _flatten(child, child_prefix, out)
+        return
+    if (
+        isinstance(value, list)
+        and prefix.endswith("location")
+        and len(value) == 2
+        and all(isinstance(item, (int, float)) for item in value)
+    ):
+        # GeoJSON-style [lon, lat] becomes Solr "lat,lon".
+        out[prefix] = "%s,%s" % (value[1], value[0])
+        return
+    if prefix == "@timestamp" and isinstance(value, (int, float)):
+        out["timestamp"] = datetime.datetime.fromtimestamp(value, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return
+    if prefix == "date" and isinstance(value, str) and value and value[-1] not in "Zz" and "+" not in value:
+        value = value + "Z"
+    if prefix == "timestamp" and isinstance(value, str) and " " in value and "T" not in value:
+        value = value.replace(" ", "T", 1)
+        if value[-1] not in "Zz" and "+" not in value:
+            value = value + "Z"
+    if prefix == "creationDate" and isinstance(value, str) and value and value[-1] not in "Zz" and "+" not in value:
+        value = value + "Z"
+    if prefix in TEXT_FIELDS and not isinstance(value, str):
+        value = str(value)
+    out[prefix] = value
+
+
+# PlanetOSM geopoint sources are exactly {"location":[lon,lat]} with no id.
+# Parsing them with full json.loads + per-doc id_lock dominates Rally wall time.
+_GEOPOINT_SRC = re.compile(
+    r'^\s*\{\s*"location"\s*:\s*\[\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)'
+    r'\s*,\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*\]\s*\}\s*$'
+)
+
+
+def solr_doc(doc, raw_id=None):
+    if raw_id is None:
+        raw_id = doc.get("geonameid", doc.get("id"))
+    if raw_id is None:
+        with Adapter.id_lock:
+            raw_id = Adapter.next_id
+            Adapter.next_id += 1
+    out = {"id": str(raw_id)}
     for key, value in doc.items():
-        if value is None:
+        # Solr pint rejects "". Elasticsearch indexed these PMC docs with pmid absent.
+        if value is None or key == "id" or (key == "pmid" and value == ""):
             continue
-        if key == "location" and isinstance(value, list) and len(value) == 2:
-            out["location"] = "%s,%s" % (value[1], value[0])
-        elif key in TEXT_FIELDS and not isinstance(value, str):
-            out[key] = str(value)
-        else:
-            out[key] = value
+        _flatten(value, key, out)
     return out
 
 
-def bulk_docs(raw):
-    index = "geonames"
+def _km(distance):
+    text = str(distance).strip().lower()
+    if text.endswith("km"):
+        return float(text[:-2])
+    if text.endswith("m"):
+        return float(text[:-1]) / 1000.0
+    return float(text)
+
+
+def _polygon(field, relation, ring):
+    rel = {"intersects": "Intersects", "disjoint": "IsDisjointTo", "within": "IsWithin", "contains": "Contains"}.get(relation, "Intersects")
+    wkt = "POLYGON((" + ", ".join("%s %s" % (point[0], point[1]) for point in ring) + "))"
+    return "{!field f=%s}%s(%s)" % (field, rel, wkt)
+
+
+def _geopoint_docs(sources, id_start):
+    """Build Solr docs for location-only geopoint bulks without json.loads per source."""
     docs = []
+    next_id = id_start
+    for explicit_id, src in sources:
+        if explicit_id is None:
+            doc_id = next_id
+            next_id += 1
+        else:
+            doc_id = explicit_id
+        match = _GEOPOINT_SRC.match(src)
+        if match is not None:
+            lon, lat = match.group(1), match.group(2)
+            docs.append({"id": str(doc_id), "location": "%s,%s" % (lat, lon)})
+            continue
+        docs.append(solr_doc(_json_loads(src), raw_id=doc_id))
+    return docs
+
+
+def _geopoint_bulk_fast(raw, id_start=None):
+    """Skip action+source json.loads for the PlanetOSM shape used by Rally geopoint."""
+    if isinstance(raw, (bytes, bytearray)):
+        # Keep bytes split for consistency; sources are ASCII lat/lon JSON.
+        lines = raw.splitlines()
+        decode = True
+    else:
+        lines = raw.splitlines()
+        decode = False
+    sources = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        i += 1
+        if not line or not line.strip():
+            continue
+        # Action line (index/create); source follows.
+        if i >= n:
+            break
+        src = lines[i]
+        if decode and isinstance(src, (bytes, bytearray)):
+            src = src.decode("utf-8")
+        sources.append((None, src))
+        i += 1
+    if id_start is None:
+        with Adapter.id_lock:
+            id_start = Adapter.next_id
+            Adapter.next_id += len(sources)
+    return "osmgeopoints", _geopoint_docs(sources, id_start)
+
+
+def _geopoint_json_bytes(raw, id_start):
+    """Solr JSON bytes for a Rally geopoint bulk.
+
+    Every PlanetOSM source line is ``{"location" : [lon, lat]}`` (38–43 bytes).
+    Building dicts and running orjson on eight threads at once is slower than
+    one thread, because the GIL serializes the work and the threads contend.
+    The caller holds ``Adapter.geopoint_translate_lock`` around this function
+    and posts the bytes after releasing it. Returns None when any source line
+    is not that shape so the general translator can take the bulk instead.
+    """
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    lines = raw.splitlines()
+    out = bytearray(b"[")
+    first = True
+    doc_id = id_start
+    count = 0
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        i += 1
+        if not line or not line.strip():
+            continue
+        if i >= n:
+            return None
+        src = lines[i]
+        i += 1
+        if not src.startswith(b'{"location"'):
+            return None
+        lb = src.find(b"[")
+        rb = src.rfind(b"]")
+        if lb < 0 or rb < lb:
+            return None
+        comma = src.find(b",", lb + 1, rb)
+        if comma < 0:
+            return None
+        lon = src[lb + 1:comma].strip()
+        lat = src[comma + 1:rb].strip()
+        if not lon or not lat or b'"' in lon or b'"' in lat or b"\\" in lon or b"\\" in lat:
+            return None
+        if not first:
+            out += b","
+        first = False
+        out += b'{"id":"'
+        out += str(doc_id).encode("ascii")
+        out += b'","location":"'
+        out += lat
+        out += b","
+        out += lon
+        out += b'"}'
+        doc_id += 1
+        count += 1
+    if count == 0:
+        return None
+    out += b"]"
+    return out, count
+
+
+def _geopoint_doc_count(raw):
+    """Docs in a Rally geopoint bulk. Same pairing as ``_geopoint_json_bytes``."""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    lines = raw.splitlines()
+    n = 0
+    i = 0
+    last = len(lines)
+    while i < last:
+        line = lines[i]
+        i += 1
+        if not line or not line.strip():
+            continue
+        if i >= last:
+            break
+        i += 1
+        n += 1
+    return n
+
+
+def translate_geopoint_job(raw, id_start):
+    """Process-pool entry. Returns Solr JSON bytes and the doc count."""
+    built = _geopoint_json_bytes(raw, id_start)
+    if built is None:
+        _index, docs = _geopoint_bulk_fast(raw, id_start=id_start)
+        return _json_dumps(docs), len(docs)
+    body, count = built
+    return bytes(body), count
+
+
+def _source_line_count(raw):
+    """Upper bound on docs in an NDJSON bulk (action+source pairs)."""
+    n = 0
+    for line in raw.splitlines():
+        if line.strip():
+            n += 1
+    return n // 2
+
+
+def _peek_bulk_index(raw, default="geonames"):
+    head = raw[:240]
+    for name in (
+        b"osmgeopoints",
+        b"weather-data-2016",
+        b"geonames",
+        b'"logs"',
+        b"pmc",
+        b'"so"',
+    ):
+        if name in head:
+            if name == b'"logs"':
+                return "logs"
+            if name == b'"so"':
+                return "so"
+            return name.decode("ascii")
+    return default
+
+
+def _bulk_docs_from_sources(index, sources, id_start):
+    loaded = []
+    for explicit_id, src in sources:
+        doc = _json_loads(src)
+        rid = explicit_id if explicit_id is not None else doc.get("geonameid", doc.get("id"))
+        loaded.append((rid, doc))
+    next_id = id_start
+    docs = []
+    for rid, doc in loaded:
+        if rid is None:
+            rid = next_id
+            next_id += 1
+        docs.append(solr_doc(doc, raw_id=rid))
+    return index, docs
+
+
+def bulk_docs(raw, id_start=None, index_hint=None):
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    # Stay on bytes. str.splitlines() also splits U+2028 and U+2029, and PMC
+    # bodies contain U+2029, so a decoded split would break one paper into
+    # several lines and the next fragment would not be an action line.
+    head = raw[:160]
+    hint = index_hint if index_hint is not None else getattr(Adapter, "current_index", None)
+    if b"osmgeopoints" in head or (hint == "osmgeopoints" and b'"location"' in head):
+        return _geopoint_bulk_fast(raw, id_start=id_start)
+
+    index = _peek_bulk_index(raw, hint or "geonames")
+    # Rally index-append is always action+source pairs. Skip action JSON; keep
+    # positional pairing so body newlines (U+2029) never become separators.
+    sources = []
     lines = raw.splitlines()
     i = 0
     while i < len(lines):
-        line = lines[i].strip()
+        line = lines[i]
         i += 1
-        if not line:
+        if not line or not line.strip():
             continue
-        action = json.loads(line)
-        op = next(iter(action))
-        meta = action[op] or {}
-        index = meta.get("_index") or index
-        if op in ("index", "create"):
-            docs.append(solr_doc(json.loads(lines[i])))
-            i += 1
-    return index, docs
+        if i >= len(lines):
+            break
+        sources.append((None, lines[i]))
+        i += 1
+
+    if id_start is None:
+        # Over-reserve: docs with geonameid/id skip the allocated values.
+        with Adapter.id_lock:
+            id_start = Adapter.next_id
+            Adapter.next_id += len(sources)
+    return _bulk_docs_from_sources(index, sources, id_start)
+
+
+def translate_bulk_job(raw, id_start, index_hint):
+    """Process-pool entry: pure translate, no shared Adapter id lock."""
+    return bulk_docs(raw, id_start=id_start, index_hint=index_hint)
+
+
+def _solr_field(name):
+    if name == "@timestamp":
+        return "timestamp"
+    return name.replace(".raw", "_raw").replace(".", "_")
+
+
+def _epoch_to_iso(value):
+    return datetime.datetime.fromtimestamp(float(value), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _solr_bound(field, value):
+    if value == "*":
+        return "*"
+    if field == "timestamp":
+        text = value if isinstance(value, str) and "T" in str(value) else _epoch_to_iso(value)
+        return '"%s"' % text
+    return _range_bound(value)
+
+
+def _range_bound(value):
+    text = str(value)
+    if text.startswith("-"):
+        return "\\" + text
+    return text
+
+
+def _range_clause(field, spec):
+    solr_field = _solr_field(field)
+    if field in RANGE_FIELDS:
+        # Stored as the document interval. Default ES relation is intersects.
+        lower = spec.get("gte", spec.get("gt"))
+        upper = spec.get("lte", spec.get("lt"))
+        parts = []
+        if upper is not None:
+            parts.append("%s_gte:[* TO %s]" % (solr_field, _range_bound(upper)))
+        if lower is not None:
+            parts.append("%s_lte:[%s TO *]" % (solr_field, _range_bound(lower)))
+        return "(" + " AND ".join(parts) + ")" if parts else "*:*"
+    start = spec.get("gte", spec.get("gt", "*"))
+    end = spec.get("lte", spec.get("lt", "*"))
+    lo = "{" if "gt" in spec and "gte" not in spec else "["
+    hi = "}" if "lt" in spec and "lte" not in spec else "]"
+    return "%s:%s%s TO %s%s" % (solr_field, lo, _solr_bound(solr_field, start), _solr_bound(solr_field, end), hi)
+
+
+def _query_clause(query):
+    if not query or "match_all" in query:
+        return "*:*"
+    if "term" in query:
+        field, value = next(iter(query["term"].items()))
+        if isinstance(value, dict):
+            value = value.get("value", value.get("query"))
+        return '%s:"%s"' % (_solr_field(field), value)
+    if "match" in query:
+        field, value = next(iter(query["match"].items()))
+        if isinstance(value, dict):
+            value = value.get("query", value)
+        if isinstance(value, (int, float)) or (isinstance(value, str) and str(value).lstrip("-").isdigit()):
+            return "%s:%s" % (_solr_field(field), value)
+        return '%s:"%s"' % (_solr_field(field), value)
+    if "match_phrase" in query:
+        field, value = next(iter(query["match_phrase"].items()))
+        return '%s:"%s"' % (_solr_field(field), value)
+    if "range" in query:
+        field, spec = next(iter(query["range"].items()))
+        return _range_clause(field, spec)
+    if "bool" in query:
+        spec = query["bool"]
+        parts = [_query_clause(clause) for clause in (spec.get("must") or [])]
+        parts.extend(_query_clause(clause) for clause in (spec.get("filter") or []))
+        should = [_query_clause(clause) for clause in (spec.get("should") or [])]
+        if should:
+            parts.append("(" + " OR ".join(should) + ")")
+        if not parts:
+            raise ValueError("unsupported bool: %s" % sorted(spec))
+        return "(" + " AND ".join(parts) + ")"
+    if "geo_bounding_box" in query:
+        field, box = next(iter(query["geo_bounding_box"].items()))
+        west, north = box["top_left"]
+        east, south = box["bottom_right"]
+        return "{!field f=%s}Intersects(ENVELOPE(%s,%s,%s,%s))" % (_solr_field(field), west, east, north, south)
+    if "geo_distance" in query:
+        spec = query["geo_distance"]
+        field = next(key for key in spec if key != "distance")
+        lon, lat = spec[field]
+        return "{!geofilt sfield=%s pt=%s,%s d=%s}" % (_solr_field(field), lat, lon, _km(spec["distance"]))
+    if "geo_shape" in query:
+        field, shape = next(iter(query["geo_shape"].items()))
+        geom = shape.get("shape") or {}
+        if geom.get("type") != "polygon":
+            raise ValueError("unsupported geo_shape: %s" % geom.get("type"))
+        return _polygon(_solr_field(field), shape.get("relation") or "intersects", geom["coordinates"][0])
+    raise ValueError("unsupported search: %s" % sorted(query))
 
 
 def solr_query(body):
     query = body.get("query") or {}
-    if "match_all" in query:
-        q = "*:*"
-    elif "term" in query:
-        field, value = next(iter(query["term"].items()))
-        field = field.replace(".raw", "_raw")
-        q = "%s:%s" % (field, value)
-    elif "match_phrase" in query:
-        field, value = next(iter(query["match_phrase"].items()))
-        q = '%s:"%s"' % (field, value)
-    else:
-        raise ValueError("unsupported search: %s" % sorted(query))
-    params = {"q": q, "rows": body.get("size", 10), "wt": "json", "fl": "id"}
+    # fl=id reads the unique key through native sorted doc values. Luxir 7e85bd7e
+    # raises "ordinal out of range" while writing that field. fl=score forces
+    # scoring and is not the old measurement. An unknown field returns the hit
+    # count without either path.
+    params = {"rows": body.get("size", 10), "wt": "json", "fl": "none"}
+    q = _query_clause(query)
+    params["q"] = q
     sorts = []
     for spec in body.get("sort") or []:
-        for field, direction in spec.items():
-            sorts.append("%s %s" % (field, direction))
+        if "_geo_distance" in spec:
+            geo = spec["_geo_distance"]
+            field = next(key for key in geo if key not in ("order", "unit", "mode", "distance_type", "ignore_unmapped"))
+            lon, lat = geo[field]
+            params["pt"] = "%s,%s" % (lat, lon)
+            params["sfield"] = field
+            sorts.append("geodist() %s" % geo.get("order", "asc"))
+        else:
+            for field, direction in spec.items():
+                if isinstance(direction, str):
+                    sorts.append("%s %s" % (_solr_field(field), direction))
     if sorts:
         params["sort"] = ",".join(sorts)
     return params
@@ -127,6 +531,27 @@ class Adapter(BaseHTTPRequestHandler):
     disable_nagle_algorithm = True
     merge_lock = threading.Lock()
     merge_thread = None
+    id_lock = threading.Lock()
+    # One geopoint translator. Eight concurrent translators lose to the GIL
+    # (about 148k docs/s vs about 529k for this bytes builder on one thread).
+    # Solr posts stay outside the lock so indexing stays concurrent.
+    geopoint_translate_lock = threading.Lock()
+    next_id = 1
+    bulk_count = 0
+    bulk_log_every = 50
+    # Rally posts /_refresh and /_forcemerge with no index name. Remember the
+    # core the current race is building so those calls do not hit geonames.
+    current_index = "geonames"
+    _tls = threading.local()
+    # Process pool for multi-field NDJSON→Solr translate (bypasses GIL).
+    # None when --backend es.
+    translate_pool = None
+    translate_workers = 0
+    # Geopoint bytes are built in this pool. Spawn so the workers do not inherit
+    # the listen socket. None when --backend es. A single in-process builder
+    # left the other seven clients waiting and Solr mostly idle.
+    geopoint_pool = None
+    geopoint_workers = 0
 
     def do_GET(self):
         self._handle()
@@ -236,21 +661,57 @@ class Adapter(BaseHTTPRequestHandler):
             self._send(*es_ok({"cluster_name": "solr-luxir", "nodes": {"solr-luxir": node}}))
             return True
         if path in ("/_refresh", "/_forcemerge", "/_bulk"):
-            index = "geonames"
+            index = Adapter.current_index
         else:
             parts = [part for part in path.split("/") if part]
             if not parts or parts[0].startswith("_"):
                 return False
             index = parts[0]
         if path.endswith("/_bulk") or path == "/_bulk":
-            index, docs = bulk_docs(raw)
-            print("bulk %s docs=%d" % (index, len(docs)), flush=True)
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8")
+            head = raw[:160]
+            hint = Adapter.current_index
+            is_geopoint = b"osmgeopoints" in head or (
+                hint == "osmgeopoints" and b'"location"' in head
+            )
+            payload = None
+            index = None
+            ndocs = None
+            if is_geopoint and Adapter.geopoint_pool is not None:
+                n = _geopoint_doc_count(raw)
+                with Adapter.id_lock:
+                    id_start = Adapter.next_id
+                    Adapter.next_id += n
+                payload, ndocs = Adapter.geopoint_pool.submit(
+                    translate_geopoint_job, raw, id_start
+                ).result()
+                if ndocs != n:
+                    raise URLError("geopoint bulk translated %s docs, reserved %s" % (ndocs, n))
+                index = "osmgeopoints"
+            elif is_geopoint:
+                with Adapter.geopoint_translate_lock:
+                    built = _geopoint_json_bytes(raw, Adapter.next_id)
+                    if built is not None:
+                        payload, ndocs = built
+                        Adapter.next_id += ndocs
+                        index = "osmgeopoints"
+            if payload is None:
+                index, docs = self._translate_bulk(raw)
+                ndocs = len(docs)
+                payload = docs
+            Adapter.current_index = index
+            Adapter.bulk_count += 1
+            if Adapter.bulk_count == 1 or Adapter.bulk_count % Adapter.bulk_log_every == 0:
+                print("bulk %s docs=%d n=%d" % (index, ndocs, Adapter.bulk_count), flush=True)
             started = time.monotonic()
-            self._solr_json("/%s/update" % index, docs)
+            # Rally index-append IDs are unique; skip Lucene delete-by-id per doc.
+            self._solr_json("/%s/update" % index, payload, overwrite=False)
             took = int((time.monotonic() - started) * 1000)
             self._send(*es_ok({"took": took, "errors": False}))
             return True
         if path.endswith("/_refresh") or path == "/_refresh":
+            print("refresh %s" % index, flush=True)
             self._solr_json("/%s/update" % index, {"commit": {}})
             self._send(*es_ok({"_shards": {"total": 1, "successful": 1, "failed": 0}}))
             return True
@@ -265,7 +726,7 @@ class Adapter(BaseHTTPRequestHandler):
                     Adapter.merge_thread = threading.Thread(
                         target=self._solr_optimize, args=(index,), daemon=True)
                     Adapter.merge_thread.start()
-                    print("forcemerge started", flush=True)
+                    print("forcemerge started %s" % index, flush=True)
             Adapter.merge_thread.join()
             try:
                 self._send(*es_ok({"_shards": {"total": 1, "successful": 1, "failed": 0}}))
@@ -276,7 +737,7 @@ class Adapter(BaseHTTPRequestHandler):
             self._send(*es_ok({"_shards": {"total": 1, "successful": 1, "failed": 0}, index: {"fields": {}}}))
             return True
         if path.endswith("/_search"):
-            body = json.loads(raw.decode("utf-8") or "{}")
+            body = _json_loads(raw or b"{}")
             try:
                 params = solr_query(body)
             except ValueError:
@@ -293,7 +754,7 @@ class Adapter(BaseHTTPRequestHandler):
             if status != 200:
                 self._send(status, {"Content-Type": "application/json"}, payload)
                 return True
-            parsed = json.loads(payload)
+            parsed = _json_loads(payload)
             response = parsed.get("response") or {}
             docs = response.get("docs") or []
             self._send(*es_ok({
@@ -308,14 +769,38 @@ class Adapter(BaseHTTPRequestHandler):
             return True
         if self.command == "DELETE":
             self._solr_admin("UNLOAD", core=index, deleteIndex="true", deleteDataDir="true", deleteInstanceDir="true", missing_ok=True)
+            Adapter.next_id = 1
+            Adapter.bulk_count = 0
             self._send(*es_ok({"acknowledged": True}))
             return True
         if self.command == "PUT":
             self._solr_admin("UNLOAD", core=index, deleteIndex="true", deleteDataDir="true", deleteInstanceDir="true", missing_ok=True)
-            self._solr_admin("CREATE", name=index, configSet="geonames")
+            Adapter.next_id = 1
+            Adapter.bulk_count = 0
+            Adapter.current_index = index
+            self._solr_admin("CREATE", name=index, configSet={"geonames": "geonames", "osmgeopoints": "geopoint", "weather-data-2016": "noaa", "logs": "httplogs", "pmc": "pmc", "so": "so"}.get(index, "geonames"))
             self._send(*es_ok({"acknowledged": True, "shards_acknowledged": True, "index": index}))
             return True
         return False
+
+    def _translate_bulk(self, raw):
+        """Geopoint stays in-process; other corpora use the process pool when enabled."""
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        head = raw[:160]
+        hint = Adapter.current_index
+        is_geopoint = b"osmgeopoints" in head or (
+            hint == "osmgeopoints" and b'"location"' in head
+        )
+        if is_geopoint or Adapter.translate_pool is None:
+            return bulk_docs(raw, index_hint=hint)
+        n = _source_line_count(raw)
+        with Adapter.id_lock:
+            id_start = Adapter.next_id
+            Adapter.next_id += n
+        return Adapter.translate_pool.submit(
+            translate_bulk_job, raw, id_start, hint
+        ).result()
 
     def _solr_admin(self, action, missing_ok=False, **params):
         params = {"action": action, "wt": "json", **params}
@@ -331,17 +816,74 @@ class Adapter(BaseHTTPRequestHandler):
         try:
             self._solr_json("/%s/update" % index,
                             {"optimize": {"maxSegments": 1, "waitSearcher": True}},
-                            timeout=1800)
+                            timeout=7200)
             print("forcemerge finished", flush=True)
         except Exception as error:  # keep the thread alive; the next poll reports done
             print("forcemerge failed: %s" % error, flush=True)
 
-    def _solr_json(self, path, payload, timeout=120):
-        data = json.dumps(payload).encode("utf-8")
-        status, body = self._request(self.upstream + path, data=data, method="POST", headers={"Content-Type": "application/json"}, timeout=timeout)
+    def _solr_conn(self):
+        parsed = urlparse(self.upstream)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base = (parsed.path or "").rstrip("/")
+        conn = getattr(Adapter._tls, "solr_conn", None)
+        if conn is None or getattr(Adapter._tls, "solr_host", None) != (host, port, base):
+            conn = http.client.HTTPConnection(host, port, timeout=120)
+            Adapter._tls.solr_conn = conn
+            Adapter._tls.solr_host = (host, port, base)
+            Adapter._tls.solr_base = base
+        return conn
+
+    def _solr_post(self, path, data, timeout):
+        conn = self._solr_conn()
+        conn.timeout = timeout
+        request_path = Adapter._tls.solr_base + path
+        try:
+            conn.request(
+                "POST",
+                request_path,
+                body=data,
+                headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+            )
+            response = conn.getresponse()
+            body = response.read()
+            return response.status, body
+        except (http.client.HTTPException, OSError) as error:
+            print("solr %s connection error: %s; retry" % (path, error), flush=True)
+            Adapter._tls.solr_conn = None
+            return self._request(
+                self.upstream + path,
+                data=data,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                timeout=timeout,
+            )
+
+    def _solr_json(self, path, payload, timeout=120, overwrite=None):
+        data = payload if isinstance(payload, (bytes, bytearray)) else _json_dumps(payload)
+        if overwrite is not None:
+            sep = "&" if "?" in path else "?"
+            path = "%s%soverwrite=%s" % (path, sep, "true" if overwrite else "false")
+        status, body = self._solr_post(path, data, timeout)
+        # A reused keep-alive socket can deliver an empty read after Jetty closes
+        # it. That is not a Solr update result; open a new connection and post once.
+        if status != 200 or not body or body[:1] not in (b"{", b"["):
+            print(
+                "solr %s bad response status=%s len=%s head=%r; retry"
+                % (path, status, len(body or b""), (body or b"")[:160]),
+                flush=True,
+            )
+            Adapter._tls.solr_conn = None
+            status, body = self._request(
+                self.upstream + path,
+                data=data,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                timeout=timeout,
+            )
         if status != 200:
-            raise URLError("solr %s failed (%s): %s" % (path, status, body.decode("utf-8", "replace")[:500]))
-        parsed = json.loads(body)
+            raise URLError("solr %s failed (%s): %s" % (path, status, (body or b"").decode("utf-8", "replace")[:500]))
+        parsed = _json_loads(body)
         header = parsed.get("responseHeader") or {}
         if header.get("status", 0) != 0:
             raise URLError("solr %s status %s" % (path, header.get("status")))
@@ -366,7 +908,7 @@ class Adapter(BaseHTTPRequestHandler):
         request = Request(self.upstream + self.path, data=raw or None, headers=headers, method=self.command)
         # ES keeps the merge task running after the client goes away, so a long
         # timeout here is safe and lets a patient client wait for completion.
-        timeout = 1800 if "/_forcemerge" in self.path else 120
+        timeout = 7200 if "/_forcemerge" in self.path else 120
         try:
             with urlopen(request, timeout=timeout) as response:
                 self._forward(response.status, response.headers, response.read())
@@ -400,13 +942,42 @@ def main():
     parser.add_argument("--listen", default="127.0.0.1:19200")
     parser.add_argument("--upstream", default="http://127.0.0.1:9200")
     parser.add_argument("--backend", choices=("es", "solr"), default="es")
+    parser.add_argument(
+        "--translate-workers",
+        type=int,
+        default=0,
+        help="Process-pool size for Solr bulk translate (0=auto min(8,cpus) on solr backend)",
+    )
     args = parser.parse_args()
     host, port = args.listen.rsplit(":", 1)
     Adapter.backend = args.backend
     Adapter.upstream = args.upstream.rstrip("/")
+    if args.backend == "solr":
+        workers = args.translate_workers or min(8, os.cpu_count() or 8)
+        # Fork before ThreadingHTTPServer spins request threads.
+        Adapter.translate_pool = ProcessPoolExecutor(max_workers=workers)
+        Adapter.translate_workers = workers
+        # Four builders. More than that crowds the 12 cores Solr is indexing on.
+        geopoint_workers = 4
+        Adapter.geopoint_pool = ProcessPoolExecutor(
+            max_workers=geopoint_workers,
+            mp_context=multiprocessing.get_context("spawn"),
+        )
+        Adapter.geopoint_workers = geopoint_workers
+        print(
+            "adapter translate pool workers=%s; geopoint bytes pool workers=%s"
+            % (workers, geopoint_workers),
+            flush=True,
+        )
     server = ThreadingHTTPServer((host, int(port)), Adapter)
     print("adapter %s backend=%s -> %s" % (args.listen, args.backend, Adapter.upstream), flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        if Adapter.translate_pool is not None:
+            Adapter.translate_pool.shutdown(wait=False, cancel_futures=True)
+        if Adapter.geopoint_pool is not None:
+            Adapter.geopoint_pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":
