@@ -264,6 +264,8 @@ and no update log; the Luxir core uses Luxir field types and components, a 4 GB
 RAM buffer and parallel flush. The client runs on the same machine. Everything
 needed to repeat it is in [`bench/geonames`](bench/geonames).
 
+The Elasticsearch comparison in [`bench/rally/results-full.md`](bench/rally/results-full.md) is a separate run, through the Rally adapter. Steps are in [`bench/rally/INSTRUCTIONS.md`](bench/rally/INSTRUCTIONS.md).
+
 Before measuring, every one of the 212 requests is checked: numFound is equal on
 both cores, and on the Luxir core the native path returns the same ids and facet
 counts as Lucene's path over the same index.

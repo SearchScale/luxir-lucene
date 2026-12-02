@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<schema name="so" version="1.6">
+  <fieldType name="string" class="org.apache.solr.luxir.codec.LuxirStrField" sortMissingLast="true" docValues="true" />
+  <fieldType name="string_long" class="solr.StrField" sortMissingLast="true" docValues="true" />
+  <fieldType name="pint" class="org.apache.solr.luxir.codec.LuxirIntPointField" docValues="true" />
+  <fieldType name="plong" class="org.apache.solr.luxir.codec.LuxirLongPointField" docValues="true" />
+  <fieldType name="pdate" class="org.apache.solr.luxir.codec.LuxirDatePointField" docValues="true" />
+  <fieldType name="text_general" class="org.apache.solr.luxir.codec.LuxirTextField" multiValued="true"
+             luxirAnalyzer='{"tokenizer":"unicode_word","filters":["lowercase"]}'/>
+
+  <field name="id" type="string" indexed="true" stored="true" required="true" />
+  <field name="_version_" type="plong" indexed="false" stored="false" docValues="true" />
+  <field name="_root_" type="string" indexed="true" stored="false" docValues="false" />
+
+  <field name="user" type="string" indexed="true" stored="false" />
+  <field name="creationDate" type="pdate" indexed="true" stored="false" />
+  <field name="title" type="text_general" indexed="true" stored="false" />
+  <field name="questionId" type="string" indexed="true" stored="false" />
+  <field name="answerId" type="string" indexed="true" stored="false" />
+  <field name="acceptedAnswerId" type="string" indexed="true" stored="false" />
+  <field name="tags" type="string" indexed="true" stored="false" multiValued="true" />
+  <field name="body" type="text_general" indexed="true" stored="false" />
+  <field name="type" type="string" indexed="true" stored="false" />
+
+  <uniqueKey>id</uniqueKey>
+</schema>

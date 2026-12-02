@@ -2,7 +2,7 @@
 """Rally talks to this process. GET / looks like Elasticsearch 7.17.
 
 The es backend proxies every other call. The solr backend translates the
-comparable geonames operations onto one Solr+Luxir core.
+tracks in this directory onto one Solr+Luxir core. See INSTRUCTIONS.md.
 """
 
 import argparse

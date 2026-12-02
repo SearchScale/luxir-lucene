@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<schema name="geopoint" version="1.6">
+  <!--
+    Solr+Luxir geopoint corpus. location uses LatLonPointSpatialField (Lucene
+    LatLonPoint BKD, 2-D) so hits match Elasticsearch geo_point. LuxirPointsFormat
+    only owns 1-D points; LatLon falls through to the Lucene delegate under
+    LuxirCodec. Rally never retrieves stored fields (_source:false / fl=none).
+  -->
+  <fieldType name="string" class="org.apache.solr.luxir.codec.LuxirStrField" sortMissingLast="true" docValues="true" />
+  <fieldType name="plong" class="org.apache.solr.luxir.codec.LuxirLongPointField" docValues="true" />
+  <fieldType name="location" class="solr.LatLonPointSpatialField"
+             spatialContextFactory="JTS"
+             geo="true" distanceUnits="kilometers" />
+
+  <field name="id" type="string" indexed="true" stored="true" required="true" />
+  <field name="_version_" type="plong" indexed="false" stored="false" docValues="true" />
+  <field name="location" type="location" indexed="true" stored="false" docValues="true" />
+
+  <uniqueKey>id</uniqueKey>
+</schema>

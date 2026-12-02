@@ -1,0 +1,202 @@
+{
+  "version": 2,
+  "description": "HTTP server logs, one index instead of the official seven, one shard, no throughput cap. Queries are the default-challenge searches both engines can run. The wide timestamp range is the stable form of the official now-relative window: from 1998-05-15 through the present, which is every document on or after that day. Aggregations, scroll, terms enum, search_after, and the can-match-shortcut variants are left out.",
+  "indices": [
+    { "name": "logs", "body": "index.json" }
+  ],
+  "corpora": [
+    {
+      "name": "http_logs",
+      "base-url": "https://rally-tracks.elastic.co/http_logs",
+      "documents": [
+        { "source-file": "documents-181998.json.bz2", "document-count": 2708746, "compressed-bytes": 13843641, "uncompressed-bytes": 363512754, "target-index": "logs" },
+        { "source-file": "documents-191998.json.bz2", "document-count": 9697882, "compressed-bytes": 49546887, "uncompressed-bytes": 1301732149, "target-index": "logs" },
+        { "source-file": "documents-201998.json.bz2", "document-count": 13053463, "compressed-bytes": 65759419, "uncompressed-bytes": 1744012279, "target-index": "logs" },
+        { "source-file": "documents-211998.json.bz2", "document-count": 17647279, "compressed-bytes": 88445049, "uncompressed-bytes": 2364230815, "target-index": "logs" },
+        { "source-file": "documents-221998.json.bz2", "document-count": 10716760, "compressed-bytes": 54274027, "uncompressed-bytes": 1438320123, "target-index": "logs" },
+        { "source-file": "documents-231998.json.bz2", "document-count": 11961342, "compressed-bytes": 61043842, "uncompressed-bytes": 1597530673, "target-index": "logs" },
+        { "source-file": "documents-241998.json.bz2", "document-count": 181463624, "compressed-bytes": 907295259, "uncompressed-bytes": 24555905444, "target-index": "logs" }
+      ]
+    }
+  ],
+  "operations": [
+    { "name": "delete-index", "operation-type": "delete-index" },
+    { "name": "create-index", "operation-type": "create-index" },
+    {
+      "name": "wait-until-healthy",
+      "operation-type": "cluster-health",
+      "index": "logs",
+      "request-params": { "wait_for_status": "green" },
+      "retry-until-success": true
+    },
+    {
+      "name": "index-append",
+      "operation-type": "bulk",
+      "bulk-size": 5000,
+      "ingest-percentage": {{ ingest_percentage | default(100) }}
+    },
+    { "name": "refresh", "operation-type": "refresh" },
+    {
+      "name": "force-merge",
+      "operation-type": "force-merge",
+      "max-num-segments": 1,
+      "mode": "polling",
+      "poll-period": 5,
+      "request-timeout": 7200
+    },
+    {
+      "name": "default",
+      "operation-type": "search",
+      "index": "logs",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_all": {} } }
+    },
+    {
+      "name": "term",
+      "operation-type": "search",
+      "index": "logs",
+      "body": {
+        "size": 10, "track_total_hits": true, "_source": false,
+        "query": { "term": { "request.raw": { "value": "GET / HTTP/1.0" } } }
+      }
+    },
+    {
+      "name": "range",
+      "operation-type": "search",
+      "index": "logs",
+      "body": {
+        "size": 10, "track_total_hits": true, "_source": false,
+        "query": { "range": { "@timestamp": { "gte": 895190400, "lt": 1798761600, "format": "epoch_second" } } }
+      }
+    },
+    {
+      "name": "200s-in-range",
+      "operation-type": "search",
+      "index": "logs",
+      "body": {
+        "size": 10, "track_total_hits": true, "_source": false,
+        "query": {
+          "bool": { "must": [
+            { "range": { "@timestamp": { "gte": 893980800, "lt": 894067200, "format": "epoch_second" } } },
+            { "match": { "status": "200" } }
+          ] }
+        }
+      }
+    },
+    {
+      "name": "400s-in-range",
+      "operation-type": "search",
+      "index": "logs",
+      "body": {
+        "size": 10, "track_total_hits": true, "_source": false,
+        "query": {
+          "bool": { "must": [
+            { "range": { "@timestamp": { "gte": 893980800, "lt": 894067200, "format": "epoch_second" } } },
+            { "match": { "status": "400" } }
+          ] }
+        }
+      }
+    },
+    {
+      "name": "desc_sort_timestamp",
+      "operation-type": "search",
+      "index": "logs",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_all": {} }, "sort": [ { "@timestamp": "desc" } ] }
+    },
+    {
+      "name": "asc_sort_timestamp",
+      "operation-type": "search",
+      "index": "logs",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_all": {} }, "sort": [ { "@timestamp": "asc" } ] }
+    },
+    {
+      "name": "sort_size_desc",
+      "operation-type": "search",
+      "index": "logs",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_all": {} }, "sort": [ { "size": "desc" } ] }
+    },
+    {
+      "name": "sort_size_asc",
+      "operation-type": "search",
+      "index": "logs",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_all": {} }, "sort": [ { "size": "asc" } ] }
+    },
+    {
+      "name": "sort_status_desc",
+      "operation-type": "search",
+      "index": "logs",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_all": {} }, "sort": [ { "status": "desc" } ] }
+    },
+    {
+      "name": "sort_status_asc",
+      "operation-type": "search",
+      "index": "logs",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_all": {} }, "sort": [ { "status": "asc" } ] }
+    }
+  ],
+  "challenges": [
+    {
+      "name": "comparable",
+      "description": "Uncapped HTTP log operations shared by Elasticsearch and Solr+Luxir.",
+      "default": true,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" },
+        { "operation": "force-merge" },
+        { "operation": "default", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "term", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "200s-in-range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "400s-in-range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "desc_sort_timestamp", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "asc_sort_timestamp", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "sort_size_desc", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "sort_size_asc", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "sort_status_desc", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "sort_status_asc", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
+    },
+    {
+      "name": "index-only",
+      "description": "Build the HTTP logs index and refresh it. Force-merge is omitted because optimizing a ~20 GB index needs a second copy that does not always fit above the 15 GB disk floor or in an 8 GB heap.",
+      "default": false,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" }
+      ]
+    },
+    {
+      "name": "queries-only",
+      "description": "Search the HTTP logs index that is already committed. Used after indexing when a force-merge cannot stay within the machine's memory.",
+      "default": false,
+      "schedule": [
+        { "operation": "default", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "term", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "200s-in-range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "400s-in-range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "desc_sort_timestamp", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "asc_sort_timestamp", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "sort_size_desc", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "sort_size_asc", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "sort_status_desc", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "sort_status_asc", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
+    },
+    {
+      "name": "ranges-only",
+      "description": "Re-measure the timestamp ranges against an index that is already built. The first pass sent epoch seconds without a format, and Elasticsearch read them as milliseconds.",
+      "default": false,
+      "schedule": [
+        { "operation": "range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "200s-in-range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "400s-in-range", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
+    }
+  ]
+}

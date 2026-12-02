@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<schema name="noaa" version="1.6">
+  <fieldType name="string" class="org.apache.solr.luxir.codec.LuxirStrField" sortMissingLast="true" docValues="true" />
+  <fieldType name="pfloat" class="org.apache.solr.luxir.codec.LuxirFloatPointField" docValues="true" />
+  <fieldType name="pdouble" class="org.apache.solr.luxir.codec.LuxirDoublePointField" docValues="true" />
+  <fieldType name="plong" class="org.apache.solr.luxir.codec.LuxirLongPointField" docValues="true" />
+  <fieldType name="pdate" class="org.apache.solr.luxir.codec.LuxirDatePointField" docValues="true" />
+  <fieldType name="location" class="solr.LatLonPointSpatialField"
+             spatialContextFactory="JTS"
+             geo="true" distanceUnits="kilometers" />
+
+  <field name="id" type="string" indexed="true" stored="true" required="true" />
+  <field name="_version_" type="plong" indexed="false" stored="false" docValues="true" />
+  <field name="_root_" type="string" indexed="true" stored="false" docValues="false" />
+  <field name="date" type="pdate" indexed="true" stored="false" />
+
+  <field name="AWND" type="pfloat" indexed="true" stored="false" />
+  <field name="EVAP" type="pfloat" indexed="true" stored="false" />
+  <field name="MDPR" type="pfloat" indexed="true" stored="false" />
+  <field name="MDTN" type="pfloat" indexed="true" stored="false" />
+  <field name="MDTX" type="pfloat" indexed="true" stored="false" />
+  <field name="MNPN" type="pfloat" indexed="true" stored="false" />
+  <field name="MXPN" type="pfloat" indexed="true" stored="false" />
+  <field name="PRCP" type="pfloat" indexed="true" stored="false" />
+  <field name="TAVG" type="pfloat" indexed="true" stored="false" />
+  <field name="THIC" type="pfloat" indexed="true" stored="false" />
+  <field name="TMAX" type="pfloat" indexed="true" stored="false" />
+  <field name="TMIN" type="pfloat" indexed="true" stored="false" />
+  <field name="TOBS" type="pfloat" indexed="true" stored="false" />
+  <field name="WESD" type="pfloat" indexed="true" stored="false" />
+  <field name="WESF" type="pfloat" indexed="true" stored="false" />
+  <field name="WSF2" type="pfloat" indexed="true" stored="false" />
+  <field name="WSF5" type="pfloat" indexed="true" stored="false" />
+  <field name="WSFG" type="pfloat" indexed="true" stored="false" />
+  <field name="WSFI" type="pfloat" indexed="true" stored="false" />
+  <field name="TRANGE_gte" type="pdouble" indexed="true" stored="false" />
+  <field name="TRANGE_lte" type="pdouble" indexed="true" stored="false" />
+  <field name="MDTRANGE_gte" type="pdouble" indexed="true" stored="false" />
+  <field name="MDTRANGE_lte" type="pdouble" indexed="true" stored="false" />
+  <field name="AWDR" type="string" indexed="true" stored="false" />
+  <field name="DAPR" type="string" indexed="true" stored="false" />
+  <field name="DASF" type="string" indexed="true" stored="false" />
+  <field name="DATN" type="string" indexed="true" stored="false" />
+  <field name="DATX" type="string" indexed="true" stored="false" />
+  <field name="DWPR" type="string" indexed="true" stored="false" />
+  <field name="MDSF" type="string" indexed="true" stored="false" />
+  <field name="PGTM" type="string" indexed="true" stored="false" />
+  <field name="PSUN" type="string" indexed="true" stored="false" />
+  <field name="SN31" type="string" indexed="true" stored="false" />
+  <field name="SN32" type="string" indexed="true" stored="false" />
+  <field name="SN33" type="string" indexed="true" stored="false" />
+  <field name="SN35" type="string" indexed="true" stored="false" />
+  <field name="SN36" type="string" indexed="true" stored="false" />
+  <field name="SN51" type="string" indexed="true" stored="false" />
+  <field name="SN52" type="string" indexed="true" stored="false" />
+  <field name="SN53" type="string" indexed="true" stored="false" />
+  <field name="SN55" type="string" indexed="true" stored="false" />
+  <field name="SN56" type="string" indexed="true" stored="false" />
+  <field name="SN57" type="string" indexed="true" stored="false" />
+  <field name="SNOW" type="string" indexed="true" stored="false" />
+  <field name="SNWD" type="string" indexed="true" stored="false" />
+  <field name="SX31" type="string" indexed="true" stored="false" />
+  <field name="SX32" type="string" indexed="true" stored="false" />
+  <field name="SX33" type="string" indexed="true" stored="false" />
+  <field name="SX35" type="string" indexed="true" stored="false" />
+  <field name="SX36" type="string" indexed="true" stored="false" />
+  <field name="SX51" type="string" indexed="true" stored="false" />
+  <field name="SX52" type="string" indexed="true" stored="false" />
+  <field name="SX53" type="string" indexed="true" stored="false" />
+  <field name="SX55" type="string" indexed="true" stored="false" />
+  <field name="SX56" type="string" indexed="true" stored="false" />
+  <field name="SX57" type="string" indexed="true" stored="false" />
+  <field name="TSUN" type="string" indexed="true" stored="false" />
+  <field name="WDF2" type="string" indexed="true" stored="false" />
+  <field name="WDF5" type="string" indexed="true" stored="false" />
+  <field name="WDFG" type="string" indexed="true" stored="false" />
+  <field name="WDMV" type="string" indexed="true" stored="false" />
+  <field name="WT01" type="string" indexed="true" stored="false" />
+  <field name="WT02" type="string" indexed="true" stored="false" />
+  <field name="WT03" type="string" indexed="true" stored="false" />
+  <field name="WT04" type="string" indexed="true" stored="false" />
+  <field name="WT05" type="string" indexed="true" stored="false" />
+  <field name="WT06" type="string" indexed="true" stored="false" />
+  <field name="WT07" type="string" indexed="true" stored="false" />
+  <field name="WT08" type="string" indexed="true" stored="false" />
+  <field name="WT09" type="string" indexed="true" stored="false" />
+  <field name="WT10" type="string" indexed="true" stored="false" />
+  <field name="WT11" type="string" indexed="true" stored="false" />
+  <field name="WT17" type="string" indexed="true" stored="false" />
+  <field name="WT18" type="string" indexed="true" stored="false" />
+  <field name="station_country" type="string" indexed="true" stored="false" />
+  <field name="station_country_code" type="string" indexed="true" stored="false" />
+  <field name="station_gsn_flag" type="string" indexed="true" stored="false" />
+  <field name="station_hcn_crn_flag" type="string" indexed="true" stored="false" />
+  <field name="station_id" type="string" indexed="true" stored="false" />
+  <field name="station_name" type="string" indexed="true" stored="false" />
+  <field name="station_state" type="string" indexed="true" stored="false" />
+  <field name="station_state_code" type="string" indexed="true" stored="false" />
+  <field name="station_wmo_id" type="string" indexed="true" stored="false" />
+  <field name="station_elevation" type="pfloat" indexed="true" stored="false" />
+  <field name="station_location" type="location" indexed="true" stored="false" docValues="true" />
+
+  <uniqueKey>id</uniqueKey>
+</schema>

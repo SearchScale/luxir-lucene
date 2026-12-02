@@ -1,0 +1,216 @@
+{
+  "version": 2,
+  "description": "NOAA daily weather, the eight range queries from Rally's default challenge. One shard, no replicas, no throughput cap, exact hit counts. TRANGE is an Elasticsearch range field: a query matches documents whose [TMIN, TMAX] interval overlaps the query interval.",
+  "indices": [
+    {
+      "name": "weather-data-2016",
+      "body": "index.json"
+    }
+  ],
+  "corpora": [
+    {
+      "name": "noaa",
+      "base-url": "https://rally-tracks.elastic.co/noaa",
+      "documents": [
+        {
+          "source-file": "documents.json.bz2",
+          "document-count": 33659481,
+          "compressed-bytes": 995480468,
+          "uncompressed-bytes": 9684262698,
+          "target-index": "weather-data-2016"
+        }
+      ]
+    }
+  ],
+  "operations": [
+    { "name": "delete-index", "operation-type": "delete-index" },
+    { "name": "create-index", "operation-type": "create-index" },
+    {
+      "name": "wait-until-healthy",
+      "operation-type": "cluster-health",
+      "index": "weather-data-2016",
+      "request-params": { "wait_for_status": "green" },
+      "retry-until-success": true
+    },
+    {
+      "name": "index-append",
+      "operation-type": "bulk",
+      "bulk-size": 5000,
+      "ingest-percentage": {{ ingest_percentage | default(100) }}
+    },
+    { "name": "refresh", "operation-type": "refresh" },
+    {
+      "name": "force-merge",
+      "operation-type": "force-merge",
+      "max-num-segments": 1,
+      "mode": "polling",
+      "poll-period": 5,
+      "request-timeout": 7200
+    },
+    {
+      "name": "range_field_big_range",
+      "operation-type": "search",
+      "index": "weather-data-2016",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": { "range": { "TRANGE": { "gte": 0, "lte": 30 } } }
+      }
+    },
+    {
+      "name": "range_field_small_range",
+      "operation-type": "search",
+      "index": "weather-data-2016",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": { "range": { "TRANGE": { "gte": -20, "lte": -10 } } }
+      }
+    },
+    {
+      "name": "range_field_conjunction_big_range_small_term_query",
+      "operation-type": "search",
+      "index": "weather-data-2016",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": {
+          "bool": {
+            "must": [
+              { "term": { "station.country_code": "JA" } },
+              { "range": { "TRANGE": { "gte": 0, "lte": 30 } } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "range_field_conjunction_small_range_small_term_query",
+      "operation-type": "search",
+      "index": "weather-data-2016",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": {
+          "bool": {
+            "must": [
+              { "term": { "station.country_code": "JA" } },
+              { "range": { "TRANGE": { "gte": -20, "lte": -10 } } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "range_field_conjunction_small_range_big_term_query",
+      "operation-type": "search",
+      "index": "weather-data-2016",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": {
+          "bool": {
+            "must": [
+              { "term": { "station.country_code": "US" } },
+              { "range": { "TRANGE": { "gte": -20, "lte": -10 } } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "range_field_conjunction_big_range_big_term_query",
+      "operation-type": "search",
+      "index": "weather-data-2016",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": {
+          "bool": {
+            "must": [
+              { "term": { "station.country_code": "US" } },
+              { "range": { "TRANGE": { "gte": 0, "lte": 30 } } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "range_field_disjunction_small_range_small_term_query",
+      "operation-type": "search",
+      "index": "weather-data-2016",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": {
+          "bool": {
+            "should": [
+              { "term": { "station.country_code": "JA" } },
+              { "range": { "TRANGE": { "gte": -20, "lte": -10 } } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "range_field_disjunction_big_range_small_term_query",
+      "operation-type": "search",
+      "index": "weather-data-2016",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": {
+          "bool": {
+            "should": [
+              { "term": { "station.country_code": "JA" } },
+              { "range": { "TRANGE": { "gte": 0, "lte": 30 } } }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "challenges": [
+    {
+      "name": "comparable",
+      "description": "Uncapped NOAA range queries shared by Elasticsearch and Solr+Luxir. Aggregations from the official track are left out.",
+      "default": true,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" },
+        { "operation": "force-merge" },
+        { "operation": "range_field_big_range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_small_range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_conjunction_big_range_small_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_conjunction_small_range_small_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_conjunction_small_range_big_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_conjunction_big_range_big_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_disjunction_small_range_small_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_disjunction_big_range_small_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
+    },
+    {
+      "name": "index-only",
+      "description": "Build the NOAA index and refresh it without force-merge.",
+      "default": false,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" }
+      ]
+    }
+  ]
+}

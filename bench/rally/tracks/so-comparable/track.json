@@ -1,0 +1,124 @@
+{
+  "version": 2,
+  "description": "StackOverflow posts shared by Elasticsearch and Solr+Luxir. Official transforms and frequent-item aggregations are omitted.",
+  "indices": [
+    {
+      "name": "so",
+      "body": "index.json"
+    }
+  ],
+  "corpora": [
+    {
+      "name": "so",
+      "base-url": "https://rally-tracks.elastic.co/so",
+      "documents": [
+        {
+          "source-file": "posts.json.bz2",
+          "document-count": 36062278,
+          "compressed-bytes": 9600716233,
+          "uncompressed-bytes": 35564808298,
+          "target-index": "so"
+        }
+      ]
+    }
+  ],
+  "operations": [
+    { "name": "delete-index", "operation-type": "delete-index" },
+    {
+      "name": "create-index",
+      "operation-type": "create-index"
+    },
+    {
+      "name": "wait-until-healthy",
+      "operation-type": "cluster-health",
+      "index": "so",
+      "request-params": { "wait_for_status": "green" },
+      "retry-until-success": true
+    },
+    {
+      "name": "index-append",
+      "operation-type": "bulk",
+      "bulk-size": 5000,
+      "ingest-percentage": 100
+    },
+    { "name": "refresh", "operation-type": "refresh" },
+    {
+      "name": "force-merge",
+      "operation-type": "force-merge",
+      "max-num-segments": 1,
+      "mode": "polling",
+      "poll-period": 10,
+      "request-timeout": 7200
+    },
+    {
+      "name": "default",
+      "operation-type": "search",
+      "index": "so",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_all": {} } }
+    },
+    {
+      "name": "term-type",
+      "operation-type": "search",
+      "index": "so",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "term": { "type": "question" } } }
+    },
+    {
+      "name": "term-tag",
+      "operation-type": "search",
+      "index": "so",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "term": { "tags": "java" } } }
+    },
+    {
+      "name": "phrase",
+      "operation-type": "search",
+      "index": "so",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_phrase": { "body": "null pointer" } } }
+    },
+    {
+      "name": "sort-date",
+      "operation-type": "search",
+      "index": "so",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": { "match_all": {} },
+        "sort": [ { "creationDate": "desc" } ]
+      }
+    }
+  ],
+  "challenges": [
+    {
+      "name": "index-only",
+      "description": "Build the StackOverflow index and refresh it. Force-merge is a separate step so it can be skipped if a second copy would drop free disk under 15 GB.",
+      "default": true,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" }
+      ]
+    },
+    {
+      "name": "merge-only",
+      "description": "Force-merge the existing index to one segment.",
+      "default": false,
+      "schedule": [
+        { "operation": "force-merge" }
+      ]
+    },
+    {
+      "name": "queries-only",
+      "description": "Search the StackOverflow index that is already committed.",
+      "default": false,
+      "schedule": [
+        { "operation": "default", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "term-type", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "term-tag", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "phrase", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "sort-date", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
+    }
+  ]
+}

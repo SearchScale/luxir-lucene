@@ -1,0 +1,112 @@
+{
+  "version": 2,
+  "description": "PMC full-text papers. The three searches from Rally's default challenge: match-all, a term on body, and a phrase on body. One shard, no replicas, no throughput cap, exact hit counts. Aggregations and scroll are left out. Bulk size stays at the official 500 because each paper is large.",
+  "indices": [
+    { "name": "pmc", "body": "index.json" }
+  ],
+  "corpora": [
+    {
+      "name": "pmc",
+      "base-url": "https://rally-tracks.elastic.co/pmc",
+      "documents": [
+        {
+          "source-file": "documents.json.bz2",
+          "document-count": 574199,
+          "compressed-bytes": 5931724449,
+          "uncompressed-bytes": 23256051757,
+          "target-index": "pmc"
+        }
+      ]
+    }
+  ],
+  "operations": [
+    { "name": "delete-index", "operation-type": "delete-index" },
+    { "name": "create-index", "operation-type": "create-index" },
+    {
+      "name": "wait-until-healthy",
+      "operation-type": "cluster-health",
+      "index": "pmc",
+      "request-params": { "wait_for_status": "green" },
+      "retry-until-success": true
+    },
+    {
+      "name": "index-append",
+      "operation-type": "bulk",
+      "bulk-size": 500,
+      "ingest-percentage": {{ ingest_percentage | default(100) }}
+    },
+    { "name": "refresh", "operation-type": "refresh" },
+    {
+      "name": "force-merge",
+      "operation-type": "force-merge",
+      "max-num-segments": 1,
+      "mode": "polling",
+      "poll-period": 5,
+      "request-timeout": 7200
+    },
+    {
+      "name": "default",
+      "operation-type": "search",
+      "index": "pmc",
+      "body": { "size": 10, "track_total_hits": true, "_source": false, "query": { "match_all": {} } }
+    },
+    {
+      "name": "term",
+      "operation-type": "search",
+      "index": "pmc",
+      "body": {
+        "size": 10, "track_total_hits": true, "_source": false,
+        "query": { "term": { "body": "physician" } }
+      }
+    },
+    {
+      "name": "phrase",
+      "operation-type": "search",
+      "index": "pmc",
+      "body": {
+        "size": 10, "track_total_hits": true, "_source": false,
+        "query": { "match_phrase": { "body": "newspaper coverage" } }
+      }
+    }
+  ],
+  "challenges": [
+    {
+      "name": "comparable",
+      "description": "Uncapped PMC searches shared by Elasticsearch and Solr+Luxir.",
+      "default": true,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" },
+        { "operation": "force-merge" },
+        { "operation": "default", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "term", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "phrase", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
+    },
+    {
+      "name": "index-only",
+      "description": "Build the PMC index and refresh it. Force-merge is omitted because a second copy of this index does not fit above the 15 GB disk floor.",
+      "default": false,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" }
+      ]
+    },
+    {
+      "name": "queries-only",
+      "description": "Search the PMC index that is already committed. Used when a force-merge of the full-text index would drop free disk under 15 GB.",
+      "default": false,
+      "schedule": [
+        { "operation": "default", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "term", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "phrase", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
+    }
+  ]
+}

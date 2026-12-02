@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  Geonames Rally schema for Solr+Luxir.
+
+  Indexing-oriented for comparable tracks (queries use _source:false / fl=none):
+  - no catch-all _text_ copyField (unused by the track)
+  - location is LatLonPoint (ES geo_point class), not RPT
+  - stored=false on workload fields (Rally never retrieves them)
+  - _version_ not indexed (no updateLog on these cores)
+-->
+<schema name="geonames" version="1.6">
+  <fieldType name="string" class="org.apache.solr.luxir.codec.LuxirStrField" sortMissingLast="true" docValues="true" />
+  <fieldType name="string_long" class="solr.StrField" sortMissingLast="true" docValues="true" />
+  <fieldType name="boolean" class="solr.BoolField" sortMissingLast="true" />
+  <fieldType name="binary" class="solr.BinaryField" />
+  <fieldType name="pint" class="org.apache.solr.luxir.codec.LuxirIntPointField" docValues="true" />
+  <fieldType name="plong" class="org.apache.solr.luxir.codec.LuxirLongPointField" docValues="true" />
+  <fieldType name="pfloat" class="org.apache.solr.luxir.codec.LuxirFloatPointField" docValues="true" />
+  <fieldType name="pdouble" class="org.apache.solr.luxir.codec.LuxirDoublePointField" docValues="true" />
+  <fieldType name="pdate" class="org.apache.solr.luxir.codec.LuxirDatePointField" docValues="true" />
+  <fieldType name="text_general" class="org.apache.solr.luxir.codec.LuxirTextField" multiValued="true"
+             luxirAnalyzer='{"tokenizer":"unicode_word","filters":["lowercase"]}'/>
+  <fieldType name="location" class="solr.LatLonPointSpatialField"
+             spatialContextFactory="JTS"
+             geo="true" distanceUnits="kilometers" />
+
+  <field name="id" type="string" indexed="true" stored="true" required="true" />
+  <field name="_version_" type="plong" indexed="false" stored="false" docValues="true" />
+  <field name="_root_" type="string" indexed="true" stored="false" docValues="false" />
+
+  <field name="elevation" type="pint" indexed="true" stored="false" />
+  <field name="name" type="text_general" indexed="true" stored="false" />
+  <field name="name_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="geonameid" type="plong" indexed="true" stored="false" />
+  <field name="feature_class" type="text_general" indexed="true" stored="false" />
+  <field name="feature_class_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="location" type="location" indexed="true" stored="false" docValues="true" />
+  <field name="cc2" type="text_general" indexed="true" stored="false" />
+  <field name="cc2_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="timezone" type="text_general" indexed="true" stored="false" />
+  <field name="timezone_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="dem" type="text_general" indexed="true" stored="false" />
+  <field name="dem_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="country_code" type="text_general" indexed="true" stored="false" />
+  <field name="country_code_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="admin1_code" type="text_general" indexed="true" stored="false" />
+  <field name="admin1_code_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="admin2_code" type="text_general" indexed="true" stored="false" />
+  <field name="admin2_code_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="admin3_code" type="text_general" indexed="true" stored="false" />
+  <field name="admin3_code_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="admin4_code" type="text_general" indexed="true" stored="false" />
+  <field name="admin4_code_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="feature_code" type="text_general" indexed="true" stored="false" />
+  <field name="feature_code_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="alternatenames" type="text_general" indexed="true" stored="false" />
+  <field name="alternatenames_raw" type="string_long" indexed="true" stored="false" docValues="true" />
+  <field name="asciiname" type="text_general" indexed="true" stored="false" />
+  <field name="asciiname_raw" type="string" indexed="true" stored="false" docValues="true" />
+  <field name="population" type="plong" indexed="true" stored="false" />
+
+  <uniqueKey>id</uniqueKey>
+
+  <copyField source="name" dest="name_raw" />
+  <copyField source="feature_class" dest="feature_class_raw" />
+  <copyField source="cc2" dest="cc2_raw" />
+  <copyField source="timezone" dest="timezone_raw" />
+  <copyField source="dem" dest="dem_raw" />
+  <copyField source="country_code" dest="country_code_raw" />
+  <copyField source="admin1_code" dest="admin1_code_raw" />
+  <copyField source="admin2_code" dest="admin2_code_raw" />
+  <copyField source="admin3_code" dest="admin3_code_raw" />
+  <copyField source="admin4_code" dest="admin4_code_raw" />
+  <copyField source="feature_code" dest="feature_code_raw" />
+  <copyField source="alternatenames" dest="alternatenames_raw" />
+  <copyField source="asciiname" dest="asciiname_raw" />
+</schema>

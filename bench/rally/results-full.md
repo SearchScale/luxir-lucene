@@ -1,6 +1,6 @@
 # Solr+Luxir and Elasticsearch
 
-Full corpora from the Elasticsearch Rally tracks, one engine at a time, both through the same adapter. The indexing table is the current comparison. Search tables are earlier races and were not run again on these indexes. The appendix keeps those earlier writeups. Its indexing times are not the table below, except the geopoint section, which restates the 1 Dec races.
+Full corpora from the Elasticsearch Rally tracks, one engine at a time, both through the same adapter. The indexing table is the current comparison. Search tables are earlier races and were not run again on these indexes. The appendix keeps those earlier writeups. Its indexing times are not the table below, except the geopoint section, which restates the 1 Dec races. Steps to repeat the races are in [INSTRUCTIONS.md](INSTRUCTIONS.md).
 
 Machine: 12 cores, 31 GiB RAM, NVMe, Linux 6.8. Elasticsearch 9.5.6. Solr 11.0.0-SNAPSHOT with the Luxir codec (`libluxir_lucene.so`). Heap 8 GB. Rally 2.13.0, pipeline `benchmark-only`, target `127.0.0.1:19200`. One shard, zero replicas, `refresh_interval` -1, eight clients, no target throughput. Bulk error rate was 0 on every race in the indexing table, and the document counts are the track counts.
 

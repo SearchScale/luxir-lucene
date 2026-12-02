@@ -1,0 +1,163 @@
+{
+  "version": 2,
+  "description": "PlanetOSM geopoint operations both engines can run. One shard, no replicas, no throughput cap. Queries are the official Rally bodies. Distance sort targets location; the published operation names pin.location, which is not in the mapping.",
+  "indices": [
+    {
+      "name": "osmgeopoints",
+      "body": "index.json"
+    }
+  ],
+  "corpora": [
+    {
+      "name": "geopoint",
+      "base-url": "https://rally-tracks.elastic.co/geopoint",
+      "documents": [
+        {
+          "source-file": "documents.json.bz2",
+          "document-count": 60844404,
+          "compressed-bytes": 505542241,
+          "uncompressed-bytes": 2448564579,
+          "target-index": "osmgeopoints"
+        }
+      ]
+    }
+  ],
+  "operations": [
+    { "name": "delete-index", "operation-type": "delete-index" },
+    { "name": "create-index", "operation-type": "create-index" },
+    {
+      "name": "wait-until-healthy",
+      "operation-type": "cluster-health",
+      "index": "osmgeopoints",
+      "request-params": { "wait_for_status": "green" },
+      "retry-until-success": true
+    },
+    {
+      "name": "index-append",
+      "operation-type": "bulk",
+      "bulk-size": 5000,
+      "ingest-percentage": {{ ingest_percentage | default(100) }}
+    },
+    { "name": "refresh", "operation-type": "refresh" },
+    {
+      "name": "force-merge",
+      "operation-type": "force-merge",
+      "max-num-segments": 1,
+      "mode": "polling",
+      "poll-period": 5,
+      "request-timeout": 7200
+    },
+    {
+      "name": "bbox",
+      "operation-type": "search",
+      "index": "osmgeopoints",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": {
+          "geo_bounding_box": {
+            "location": { "top_left": [-0.1, 61.0], "bottom_right": [15.0, 48.0] }
+          }
+        }
+      }
+    },
+    {
+      "name": "distance",
+      "operation-type": "search",
+      "index": "osmgeopoints",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": { "geo_distance": { "distance": "400km", "location": [7.0, 55.0] } }
+      }
+    },
+    {
+      "name": "polygon",
+      "operation-type": "search",
+      "index": "osmgeopoints",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": {
+          "geo_shape": {
+            "location": {
+              "shape": {
+                "type": "polygon",
+                "coordinates": [[
+                  [-0.1, 49.0], [5.0, 48.0], [15.0, 49.0], [14.0, 60.0], [-0.1, 61.0], [-0.1, 49.0]
+                ]]
+              },
+              "relation": "intersects"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "distance-sort",
+      "operation-type": "search",
+      "index": "osmgeopoints",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "_source": false,
+        "query": { "match_all": {} },
+        "sort": [
+          {
+            "_geo_distance": {
+              "location": [-7.0, 55.0],
+              "order": "asc",
+              "unit": "km",
+              "distance_type": "arc"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "challenges": [
+    {
+      "name": "comparable",
+      "description": "Uncapped PlanetOSM geopoint operations shared by Elasticsearch and Solr+Luxir.",
+      "default": true,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" },
+        { "operation": "force-merge" },
+        { "operation": "bbox", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "distance", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "polygon", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "distance-sort", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
+    },
+    {
+      "name": "index-only",
+      "description": "Build the geopoint index and refresh it without force-merge.",
+      "default": false,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" }
+      ]
+    },
+    {
+      "name": "queries-only",
+      "description": "Search an already-built geopoint index (LatLonPoint or geo_point).",
+      "default": false,
+      "schedule": [
+        { "operation": "bbox", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "distance", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "polygon", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "distance-sort", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
+    }
+  ]
+}

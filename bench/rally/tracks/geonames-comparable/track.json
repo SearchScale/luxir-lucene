@@ -159,6 +159,32 @@
         { "operation": "desc_sort_geonameid", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
         { "operation": "asc_sort_geonameid", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
       ]
+    },
+    {
+      "name": "index-only",
+      "description": "Build the geonames index and refresh it without force-merge.",
+      "default": false,
+      "schedule": [
+        { "operation": "delete-index" },
+        { "operation": "create-index" },
+        { "operation": "wait-until-healthy" },
+        { "operation": "index-append", "clients": 8 },
+        { "operation": "refresh" }
+      ]
+    },
+    {
+      "name": "queries-only",
+      "description": "Search the geonames index that is already committed and force-merged.",
+      "default": false,
+      "schedule": [
+        { "operation": "default", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "term", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "phrase", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "desc_sort_population", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "asc_sort_population", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "desc_sort_geonameid", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "asc_sort_geonameid", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
     }
   ]
 }

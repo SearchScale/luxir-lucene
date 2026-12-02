@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  Solr+Luxir geopoint config. Same Luxir codec / update path as geonames.
+  Location stays on LatLonPointSpatialField (see schema.xml).
+-->
+<config>
+  <luceneMatchVersion>9.0</luceneMatchVersion>
+  <lib dir="${luxir.jts.lib}" regex="jts-.*\.jar"/>
+  <dataDir>${solr.data.dir:}</dataDir>
+  <directoryFactory name="DirectoryFactory"
+                    class="${solr.directoryFactory:solr.NRTCachingDirectoryFactory}"/>
+  <codecFactory class="org.apache.solr.luxir.codec.LuxirCodecFactory"/>
+  <searchComponent name="query" class="org.apache.solr.luxir.codec.LuxirCodecQueryComponent"/>
+  <searchComponent name="facet" class="org.apache.solr.luxir.codec.LuxirFacetComponent"/>
+  <searchComponent name="facet_module" class="org.apache.solr.luxir.codec.LuxirFacetModule"/>
+  <schemaFactory class="ClassicIndexSchemaFactory"/>
+  <indexConfig>
+    <ramBufferSizeMB>4096</ramBufferSizeMB>
+    <useCompoundFile>false</useCompoundFile>
+    <lockType>${solr.lock.type:native}</lockType>
+  </indexConfig>
+  <updateHandler class="solr.DirectUpdateHandler2">
+    <autoCommit><maxTime>-1</maxTime></autoCommit>
+    <autoSoftCommit>
+      <maxTime>${solr.autoSoftCommit.maxTime:-1}</maxTime>
+    </autoSoftCommit>
+  </updateHandler>
+  <query>
+    <filterCache size="512" initialSize="512" autowarmCount="0"/>
+    <queryResultCache size="0"/>
+    <documentCache size="0"/>
+    <enableLazyFieldLoading>true</enableLazyFieldLoading>
+    <queryResultWindowSize>20</queryResultWindowSize>
+    <queryResultMaxDocsCached>200</queryResultMaxDocsCached>
+    <useColdSearcher>false</useColdSearcher>
+  </query>
+  <requestDispatcher>
+    <requestParsers enableRemoteStreaming="true"
+                    multipartUploadLimitInKB="-1"
+                    formdataUploadLimitInKB="-1"
+                    addHttpRequestToContext="false"/>
+    <httpCaching never304="true" />
+  </requestDispatcher>
+  <requestHandler name="/select" class="solr.SearchHandler">
+    <lst name="defaults">
+      <str name="echoParams">explicit</str>
+      <int name="rows">10</int>
+    </lst>
+  </requestHandler>
+  <requestHandler name="/query" class="solr.SearchHandler">
+    <lst name="defaults">
+      <str name="echoParams">explicit</str>
+      <str name="wt">json</str>
+      <str name="indent">true</str>
+    </lst>
+  </requestHandler>
+  <requestHandler name="/update" class="org.apache.solr.luxir.codec.LuxirUpdateRequestHandler">
+    <lst name="defaults">
+      <bool name="overwrite">false</bool>
+    </lst>
+  </requestHandler>
+  <updateRequestProcessorChain name="parallel-flush" default="true">
+    <processor class="org.apache.solr.luxir.codec.ParallelFlushUpdateProcessorFactory"/>
+    <processor class="solr.LogUpdateProcessorFactory"/>
+    <processor class="solr.DistributedUpdateProcessorFactory"/>
+    <processor class="solr.RunUpdateProcessorFactory"/>
+  </updateRequestProcessorChain>
+  <requestHandler name="/admin/ping" class="solr.PingRequestHandler">
+    <lst name="invariants">
+      <str name="q">solrpingquery</str>
+    </lst>
+    <lst name="defaults">
+      <str name="echoParams">all</str>
+    </lst>
+  </requestHandler>
+</config>

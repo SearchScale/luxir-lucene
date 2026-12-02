@@ -1,0 +1,15 @@
+{
+  "settings": {
+    "index.number_of_shards": 1,
+    "index.number_of_replicas": 0,
+    "index.refresh_interval": "-1",
+    "index.requests.cache.enable": false
+  },
+  "mappings": {
+    "dynamic": "strict",
+    "_source": { "enabled": true },
+    "properties": {
+      "location": { "type": "geo_point" }
+    }
+  }
+}
