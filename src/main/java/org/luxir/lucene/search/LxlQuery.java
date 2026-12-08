@@ -43,6 +43,8 @@ import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.similarities.BM25Similarity;
 import org.apache.lucene.search.similarities.PerFieldSimilarityWrapper;
 import org.apache.lucene.search.similarities.Similarity;
+import org.apache.lucene.util.NumericUtils;
+import org.luxir.lucene.LxlNative;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
@@ -360,6 +362,27 @@ public final class LxlQuery {
           }
           body.write(10);
           i32(columns.size() - 1);
+          i64(lo);
+          i64(hi);
+          return true;
+        }
+        if (owner == org.apache.lucene.document.FloatPoint.class || owner == org.apache.lucene.document.DoublePoint.class) {
+          boolean doubles = owner == org.apache.lucene.document.DoublePoint.class;
+          long lo = doubles
+              ? NumericUtils.sortableBytesToLong(pr.getLowerPoint(), 0)
+              : NumericUtils.sortableBytesToInt(pr.getLowerPoint(), 0);
+          long hi = doubles
+              ? NumericUtils.sortableBytesToLong(pr.getUpperPoint(), 0)
+              : NumericUtils.sortableBytesToInt(pr.getUpperPoint(), 0);
+          columns.add(new ColumnRange(pr.getField(), lo, hi, doubles ? 0 : 1L << 31));
+          fieldless = true;
+          if (scores) {
+            body.write(5); // constant score 1, as Lucene's range queries score
+            f32(1f);
+          }
+          body.write(16);
+          i32(columns.size() - 1);
+          i32(doubles ? LxlNative.SORT_DOUBLE_BITS : LxlNative.SORT_FLOAT_BITS);
           i64(lo);
           i64(hi);
           return true;

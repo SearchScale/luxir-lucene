@@ -1,6 +1,6 @@
 # Solr+Luxir and Elasticsearch
 
-Full corpora from the Elasticsearch Rally tracks, one engine at a time, both through the same adapter. The indexing table is the current comparison. Search tables are earlier races and were not run again on these indexes. The appendix keeps those earlier writeups. Its indexing times are not the table below, except the geopoint section, which restates the 1 Dec races. Steps to repeat the races are in [INSTRUCTIONS.md](INSTRUCTIONS.md).
+Full corpora from the Elasticsearch Rally tracks, one engine at a time, both through the same adapter. Elasticsearch numbers below are the 2 Dec 2026 run. Solr numbers are a 7 Dec 2026 rerun of the same tracks on the optimized codec, searched on that day's unmerged index. The two engines were not started together on 7 Dec. The appendix keeps earlier writeups. Do not cite the appendix against these tables. Steps to repeat the races are in [INSTRUCTIONS.md](INSTRUCTIONS.md).
 
 Machine: 12 cores, 31 GiB RAM, NVMe, Linux 6.8. Elasticsearch 9.5.6. Solr 11.0.0-SNAPSHOT with the Luxir codec (`libluxir_lucene.so`). Heap 8 GB. Rally 2.13.0, pipeline `benchmark-only`, target `127.0.0.1:19200`. One shard, zero replicas, `refresh_interval` -1, eight clients, no target throughput. Bulk error rate was 0 on every race in the indexing table, and the document counts are the track counts.
 
@@ -8,146 +8,145 @@ Indexing time is the slowest of the eight `index-append` workers in `~/.rally/lo
 
 Elasticsearch requests are proxied. Solr requests are translated in the adapter. Geonames, NOAA, HTTP logs, PMC, and StackOverflow use an 8-process translator. Geopoint builds its JSON in a 4-process pool. The direct geonames row has no adapter.
 
-Elasticsearch geonames, NOAA, HTTP logs, PMC, and StackOverflow were indexed on 27 Nov 2026. Those Solr races were indexed on 30 Nov 2026. Geopoint was indexed on both engines on 1 Dec 2026. Geonames and NOAA Elasticsearch used the `comparable` challenge, so those two indexes were force-merged after the timed index task. Every other indexing race was `index-only` and was left unmerged. Solr `ramBufferSizeMB` was 4096 for geonames, geopoint, and NOAA, 1024 for PMC, and 512 for HTTP logs and StackOverflow.
+Every indexing race in the table was `index-only` and was left unmerged. Nothing was force-merged. Solr has fewer segments than Elasticsearch on every corpus. Search times are for those segment counts. Solr `ramBufferSizeMB` was 4096 for geonames, geopoint, and NOAA, 1024 for PMC, and 512 for HTTP logs and StackOverflow.
 
 ## Indexing
 
 | Corpus | Documents | ES time | ES docs/s | Solr time | Solr docs/s | Solr / ES |
 |---|---:|---:|---:|---:|---:|---:|
-| Geonames | 11,396,503 | 144.0 s | 79,131 | 123.6 s | 92,173 | 0.86× |
+| Geonames | 11,396,503 | 137.9 s | 82,653 | 136.1 s | 83,727 | 0.99× |
 | Geonames, direct 1M | 1,000,000 | 12.011 s | 83,257 | 9.815 s | 101,882 | 0.82× |
-| Geopoint | 60,844,404 | 220.5 s | 275,951 | 154.5 s | 393,738 | 0.70× |
-| NOAA | 33,659,481 | 449.5 s | 74,887 | 409.4 s | 82,225 | 0.91× |
-| HTTP logs | 247,249,096 | 1,820.7 s | 135,796 | 1,672.4 s | 147,838 | 0.92× |
-| PMC | 574,199 | 959.5 s | 598 | 259.3 s | 2,214 | 0.27× |
-| StackOverflow | 36,062,278 | 2,092.6 s | 17,233 | 625.5 s | 57,652 | 0.30× |
+| Geopoint | 60,844,404 | 252.9 s | 240,563 | 178.8 s | 340,358 | 0.71× |
+| NOAA | 33,659,481 | 376.0 s | 89,524 | 402.3 s | 83,665 | 1.07× |
+| HTTP logs | 247,249,096 | 1,799.2 s | 137,424 | 1,696.1 s | 145,777 | 0.94× |
+| PMC | 574,199 | 819.3 s | 701 | 236.3 s | 2,429 | 0.29× |
+| StackOverflow | 36,062,278 | 1,662.3 s | 21,695 | 576.3 s | 62,578 | 0.35× |
 
-The direct row is the first 1,000,000 geonames documents, measured on 13 Nov 2026 with prebuilt batches and eight clients. Its docs/s are the recorded rates, 83,257 and 101,882. It is not part of the November 30 remasure.
+The direct row is the first 1,000,000 geonames documents, measured on 13 Nov 2026 with prebuilt batches and eight clients. Its docs/s are the recorded rates, 83,257 and 101,882. It is not part of either Rally run above.
 
-| Corpus | ES race | Solr race |
+| Corpus | ES race (2 Dec) | Solr race (7 Dec) |
 |---|---|---|
-| Geonames | `911453cb` | `c38a12a4` |
-| Geopoint | `832b97e0` | `db3531a0` |
-| NOAA | `a8121aed` | `c9884fe7` |
-| HTTP logs | `efaa4927` | `e8de2937` |
-| PMC | `d4001cdc` | `424f194a` |
-| StackOverflow | `f0de9d87` | `d740aaef` |
+| Geonames | `52861533` | `7b0ba9d5` |
+| Geopoint | `75417eea` | `27461ed5` |
+| NOAA | `41120ce8` | `9c9b622d` |
+| HTTP logs | `7ab38777` | `7bcc1283` |
+| PMC | `6413b6dc` | `f86bcc34` |
+| StackOverflow | `2a64a180` | `3460fdd7` |
 
-Geonames was the full file (`ingest_percentage` 100), not the track's default 1% slice. On geopoint, an earlier same-day Solr race that still translated inside one process (`08ecd80a`) took 421.0 s (144,533 docs/s). The 154.5 s row is the 4-process builder.
+Geonames was the full file (`ingest_percentage` 100), not the track's default 1% slice. Elasticsearch indexed NOAA faster than Solr. Solr indexed the other five corpora faster. PMC and StackOverflow are the large indexing wins. Geonames is inside 2%.
 
 ## Index size
 
-Bytes are from the indexing races above, after that race finished. Elasticsearch figures are Rally `store_size` and `segment_count`. Solr figures are the core `sizeInBytes` and segment count read before the index was deleted. Solr fields in these runs are `stored=false`. Elasticsearch stores `_source`. Geonames and NOAA Elasticsearch sizes are after force-merge. The Solr sizes next to them are unmerged.
+Bytes are from the indexing races above, after that race finished. Elasticsearch figures are Rally `store_size` and `segment_count`. Solr figures are the core `sizeInBytes` and segment count read before the index was deleted. Both sides are unmerged. Solr fields in these runs are `stored=false`. Elasticsearch stores `_source`. Solr also has fewer segments, which makes an index smaller on its own.
 
 | Corpus | ES bytes | ES B/doc | ES segments | Solr bytes | Solr B/doc | Solr segments |
 |---|---:|---:|---:|---:|---:|---:|
-| Geonames | 2,830,113,966 | 248.3 | 1 | 2,815,840,585 | 247.1 | 10 |
-| Geopoint | 4,654,644,437 | 76.5 | 36 | 2,486,263,697 | 40.9 | 9 |
-| NOAA | 6,680,462,512 | 198.5 | 1 | 3,857,133,375 | 114.6 | 11 |
-| HTTP logs | 20,577,583,558 | 83.2 | 95 | 15,252,759,087 | 61.7 | 19 |
-| PMC | 30,403,463,918 | 52,949 | 69 | 12,642,356,999 | 22,017 | 18 |
-| StackOverflow | 39,190,231,167 | 1,086.7 | 46 | 17,379,107,835 | 481.9 | 26 |
+| Geonames | 4,142,074,481 | 363.5 | 36 | 2,826,134,449 | 248.0 | 10 |
+| Geopoint | 4,218,094,734 | 69.3 | 26 | 2,492,021,988 | 41.0 | 9 |
+| NOAA | 6,896,300,768 | 204.9 | 26 | 3,860,660,962 | 114.7 | 12 |
+| HTTP logs | 21,640,755,187 | 87.5 | 86 | 15,325,169,842 | 62.0 | 21 |
+| PMC | 29,188,950,945 | 50,834 | 54 | 9,990,398,211 | 17,399 | 12 |
+| StackOverflow | 35,555,641,598 | 986.0 | 62 | 15,485,145,311 | 429.4 | 27 |
 
 An earlier single-segment geonames breakdown (stored fields on) was 2.86 GB for Elasticsearch and 5.32 GB for Solr+Luxir. That pair is in the appendix. It is not the size of the indexes in the table above.
 
 ## Searches
 
-These searches were not repeated on the indexes in the tables above. Latency is the 50th percentile and throughput is Rally's mean over 30 seconds with eight clients, 10 seconds of warmup, and `track_total_hits: true`. A result near 5.5 ms and about 1,200 ops/s is the adapter's floor for eight clients. It is not an engine latency.
+Solr searches ran on the 7 Dec indexes. Elasticsearch searches are the 2 Dec races on that day's indexes. Latency is the 50th percentile and throughput is Rally's mean over 30 seconds with eight clients, 10 seconds of warmup, and `track_total_hits: true`. A result near 5.5 ms and about 1,000–1,200 ops/s is the adapter's floor for eight clients. It is not an engine latency. Query error rate was 0 on every operation below.
 
 ### Geonames
 
-Re-race after `TCP_NODELAY` (`ac423738`, `ac577379`), one segment each. An earlier run sat on a 45 ms delayed-ACK floor and is not used.
+Unmerged. Elasticsearch 36 segments, Solr 10. Races `04290dd2` and `b0211516`. Hits match. Every search, including the sorts, is on the adapter floor.
 
 | Operation | ES p50 (ms) | Solr p50 (ms) | ES ops/s | Solr ops/s | Hits | Faster |
 |---|---:|---:|---:|---:|---:|---|
-| match-all | 5.38 | 5.71 | 1,209 | 1,140 | 11,396,503 | floor |
-| term `country_code.raw:AT` | 5.55 | 5.80 | 1,279 | 1,193 | 46,502 | floor |
-| phrase `name:"Sankt Georgen"` | 5.47 | 5.84 | 1,284 | 1,196 | 58 | floor |
-| population desc | 8.66 | 122.75 | 800 | 64 | 11,396,503 | ES |
-| population asc | 5.60 | 121.43 | 1,281 | 65 | 11,396,503 | ES |
-| geonameid desc | 8.13 | 123.78 | 881 | 64 | 11,396,503 | ES |
-| geonameid asc | 9.57 | 122.53 | 761 | 65 | 11,396,503 | ES |
+| match-all | 5.79 | 5.37 | 1,029 | 1,192 | 11,396,503 | floor |
+| term `country_code.raw:AT` | 5.87 | 5.47 | 1,171 | 1,231 | 46,502 | floor |
+| phrase `name:"Sankt Georgen"` | 6.28 | 5.54 | 1,102 | 1,249 | 58 | floor |
+| population desc | 6.56 | 5.63 | 1,058 | 1,232 | 11,396,503 | floor |
+| population asc | 5.98 | 5.49 | 1,176 | 1,270 | 11,396,503 | floor |
+| geonameid desc | 6.61 | 5.76 | 1,086 | 1,215 | 11,396,503 | floor |
+| geonameid asc | 6.39 | 5.83 | 1,107 | 1,210 | 11,396,503 | floor |
 
-Direct single-client measurements, no adapter: match-all, the term, and the phrase are 1.6–1.8 ms on Solr+Luxir and 9.1–13.4 ms on Elasticsearch. Sorts stay with Elasticsearch (about 27 ms against 95–98 ms).
+Direct single-client measurements from 13 Nov, no adapter, are in the appendix. They are not this index.
 
 ### Geopoint
 
-LatLonPoint, unmerged, 30 Nov 2026. Elasticsearch race `e74e16db` (28 segments). Solr+Luxir race `5849d405` on index `b94114a8` (12 segments). Hits differ by 1–3 documents. The older prefix-tree configuration over-counted and is not used.
+LatLonPoint, unmerged. Elasticsearch race `d82067bb` (26 segments). Solr race `11dd23ac` (9 segments). Hits differ by 1–3 documents. Solr is faster on all four.
 
 | Operation | ES p50 (ms) | Solr p50 (ms) | ES ops/s | Solr ops/s | ES hits | Solr hits | Faster |
 |---|---:|---:|---:|---:|---:|---:|---|
-| bbox | 186.3 | 214.6 | 37.0 | 34.9 | 12,416,674 | 12,416,671 | ES |
-| distance 400 km | 75.2 | 92.6 | 94.7 | 82.3 | 3,095,669 | 3,095,668 | ES |
-| polygon | 123.4 | 221.0 | 59.3 | 35.4 | 11,541,602 | 11,541,601 | ES |
-| distance sort | 6,435 | 2,909 | 1.07 | 2.38 | 60,844,404 | 60,844,404 | Solr |
+| bbox | 171.9 | 62.3 | 39.0 | 124 | 12,416,674 | 12,416,671 | Solr |
+| distance 400 km | 76.7 | 42.7 | 93.3 | 184 | 3,095,669 | 3,095,668 | Solr |
+| polygon | 117.5 | 97.0 | 63.2 | 80.8 | 11,541,602 | 11,541,601 | Solr |
+| distance sort | 6,701 | 3,231 | 1.04 | 2.24 | 60,844,404 | 60,844,404 | Solr |
 
 ### NOAA
 
-One segment each. Elasticsearch was faster on all eight. Hits match. Race ids are in the appendix.
+Unmerged. Elasticsearch 26 segments, Solr 12. Races `3fa39666` and `f98d6d66`. Hits match. Solr is faster on all eight.
 
 | Operation | ES p50 (ms) | Solr p50 (ms) | ES ops/s | Solr ops/s | Hits | Faster |
 |---|---:|---:|---:|---:|---:|---|
-| TRANGE 0..30 | 253.7 | 479.8 | 29.0 | 15.2 | 11,657,335 | ES |
-| TRANGE -20..-10 | 44.7 | 326.4 | 173 | 24.2 | 1,097,836 | ES |
-| 0..30 AND JA | 27.9 | 519.2 | 269 | 15.0 | 75,662 | ES |
-| -20..-10 AND JA | 40.4 | 303.8 | 190 | 25.7 | 859 | ES |
-| -20..-10 AND US | 60.3 | 287.1 | 127 | 26.3 | 724,681 | ES |
-| 0..30 AND US | 379.3 | 970.8 | 20.1 | 7.7 | 7,985,222 | ES |
-| -20..-10 OR JA | 62.5 | 293.6 | 118 | 27.1 | 1,259,847 | ES |
-| 0..30 OR JA | 347.3 | 471.2 | 22.5 | 16.2 | 11,744,543 | ES |
+| TRANGE 0..30 | 124.8 | 14.4 | 54.9 | 458 | 11,657,335 | Solr |
+| TRANGE -20..-10 | 31.7 | 13.5 | 239 | 547 | 1,097,836 | Solr |
+| 0..30 AND JA | 21.5 | 17.9 | 305 | 417 | 75,662 | Solr |
+| -20..-10 AND JA | 24.3 | 14.6 | 310 | 512 | 859 | Solr |
+| -20..-10 AND US | 51.9 | 25.5 | 146 | 307 | 724,681 | Solr |
+| 0..30 AND US | 281.3 | 19.9 | 28.0 | 389 | 7,985,222 | Solr |
+| -20..-10 OR JA | 56.3 | 27.4 | 126 | 283 | 1,259,847 | Solr |
+| 0..30 OR JA | 256.0 | 30.5 | 31.0 | 263 | 11,744,543 | Solr |
 
 ### HTTP logs
 
-Searches below are the earlier paired races: Elasticsearch force-merged to 1 segment, Solr left at 25 segments because optimize did not fit in the heap. Elasticsearch hit counts were not stored.
-
-The 27 Nov Elasticsearch index in the indexing table is a different index (95 segments, not force-merged). Its queries-only race `892b61e7` measured the wide timestamp range at 967 ms (7.66 ops/s), not 16.8 s. That race was not paired with a new Solr search.
-
-| Operation | ES p50 (ms) | Solr p50 (ms) | ES ops/s | Solr ops/s | Solr hits | Faster |
-|---|---:|---:|---:|---:|---:|---|
-| match-all | 5.41 | 5.64 | 1,177 | 1,132 | 247,249,096 | floor |
-| term `GET / HTTP/1.0` | 5.67 | 43.2 | 1,230 | 184 | 1,890,606 | ES |
-| timestamp ≥ 1998-05-15 | 16,787 | 40.9 | 0.11 | 193 | 226,905,512 | Solr |
-| 1998-05-01 AND status 200 | 76.6 | 48.5 | 98.7 | 161 | 991,488 | Solr |
-| 1998-05-01 AND status 400 | 6.35 | 6.47 | 1,113 | 1,089 | 20 | floor |
-| `@timestamp` desc | 12.0 | 2,489 | 582 | 2.93 | 247,249,096 | ES |
-| `@timestamp` asc | 444 | 2,727 | 17.8 | 2.83 | 247,249,096 | ES |
-| `size` desc | 1,115 | 2,585 | 6.46 | 2.80 | 247,249,096 | ES |
-| `size` asc | 5.66 | 2,413 | 1,251 | 3.00 | 247,249,096 | ES |
-| `status` desc | 43.7 | 2,422 | 174 | 2.96 | 247,249,096 | ES |
-| `status` asc | 5.59 | 2,383 | 1,277 | 3.01 | 247,249,096 | ES |
-
-### PMC
-
-Unmerged. Elasticsearch 27 segments, Solr 17. Empty `pmid` strings were omitted on Solr because the int point type rejects `""`. The three hit counts match. All three searches are on the adapter floor. A single Solr request reported QTime 0 ms, 1 ms, and 2 ms.
-
-| Operation | ES p50 (ms) | Solr p50 (ms) | ES ops/s | Solr ops/s | Hits |
-|---|---:|---:|---:|---:|---:|
-| match-all | 7.35 | 5.85 | 791 | 1,113 | 574,199 |
-| term `body:physician` | 7.40 | 6.28 | 918 | 1,104 | 41,344 |
-| phrase `body:"newspaper coverage"` | 8.23 | 6.90 | 867 | 1,043 | 141 |
-
-### StackOverflow
-
-Unmerged. Elasticsearch 58 segments, Solr 19. Hits match on all five.
+Unmerged. Elasticsearch 86 segments, Solr 21. Races `26ea49c6` and `8be76a7a`. Hits match on all eleven. The wide timestamp range is 6.1 ms against 948 ms. Sorts are on the adapter floor. An older force-merged Elasticsearch measurement of 16.8 s for that wide range is a different index and is not this comparison.
 
 | Operation | ES p50 (ms) | Solr p50 (ms) | ES ops/s | Solr ops/s | Hits | Faster |
 |---|---:|---:|---:|---:|---:|---|
-| match-all | 5.84 | 5.91 | 1,051 | 1,106 | 36,062,278 | floor |
-| term `type:question` | 6.43 | 6.17 | 1,084 | 1,119 | 14,015,379 | floor |
-| term `tags:java` | 6.66 | 5.94 | 1,073 | 1,180 | 1,269,994 | floor |
-| phrase `body:"null pointer"` | 41.8 | 58.0 | 179 | 134 | 30,584 | ES |
-| `creationDate` desc | 86.4 | 488.9 | 86.5 | 15.5 | 36,062,278 | ES |
+| match-all | 5.96 | 5.32 | 1,022 | 1,224 | 247,249,096 | floor |
+| term `GET / HTTP/1.0` | 7.13 | 5.57 | 970 | 1,154 | 1,890,606 | floor |
+| timestamp ≥ 1998-05-15 | 947.9 | 6.09 | 7.82 | 1,151 | 226,905,512 | Solr |
+| 1998-05-01 AND status 200 | 44.9 | 33.2 | 170 | 231 | 991,488 | Solr |
+| 1998-05-01 AND status 400 | 6.70 | 6.13 | 1,030 | 1,143 | 20 | floor |
+| `@timestamp` desc | 10.7 | 5.56 | 660 | 1,246 | 247,249,096 | floor |
+| `@timestamp` asc | 58.2 | 5.54 | 132 | 1,258 | 247,249,096 | Solr |
+| `size` desc | 7.17 | 6.14 | 986 | 1,186 | 247,249,096 | floor |
+| `size` asc | 6.47 | 5.75 | 1,095 | 1,211 | 247,249,096 | floor |
+| `status` desc | 6.66 | 6.22 | 1,063 | 1,146 | 247,249,096 | floor |
+| `status` asc | 6.46 | 5.50 | 1,098 | 1,264 | 247,249,096 | floor |
+
+### PMC
+
+Unmerged. Elasticsearch 54 segments, Solr 12. Races `f1f7fb4e` and `173b4911`. Hits match. All three searches are on the adapter floor.
+
+| Operation | ES p50 (ms) | Solr p50 (ms) | ES ops/s | Solr ops/s | Hits |
+|---|---:|---:|---:|---:|---:|
+| match-all | 7.47 | 5.37 | 746 | 1,191 | 574,199 |
+| term `body:physician` | 7.66 | 5.61 | 898 | 1,085 | 41,344 |
+| phrase `body:"newspaper coverage"` | 8.45 | 5.84 | 845 | 1,200 | 141 |
+
+### StackOverflow
+
+Unmerged. Elasticsearch 62 segments, Solr 27. Races `bafdc5a8` and `f1d25d5c`. Hits match on all five. The date sort is on the adapter floor. `type:question` has a 5.6 ms median, but Solr's mean throughput on that operation is 102 ops/s against 1,008.
+
+| Operation | ES p50 (ms) | Solr p50 (ms) | ES ops/s | Solr ops/s | Hits | Faster |
+|---|---:|---:|---:|---:|---:|---|
+| match-all | 6.03 | 5.72 | 919 | 1,122 | 36,062,278 | floor |
+| term `type:question` | 6.67 | 5.64 | 1,008 | 102 | 14,015,379 | see note |
+| term `tags:java` | 6.79 | 5.56 | 1,032 | 1,251 | 1,269,994 | floor |
+| phrase `body:"null pointer"` | 46.9 | 36.1 | 158 | 218 | 30,584 | Solr |
+| `creationDate` desc | 81.4 | 5.60 | 87.5 | 1,235 | 36,062,278 | Solr |
 
 ## What this does not claim
 
-- OpenSearch and `nyc_taxis` were not run.
-- Search rankings above are not rankings of the 30 Nov and 1 Dec indexes.
+- OpenSearch, plain Solr, and `nyc_taxis` were not in this comparison. Elasticsearch was not re-run on 7 Dec.
+- Indexes were not force-merged. Search times belong to the segment counts in the size table.
 - NOAA queries are numeric range intersections, not the text path.
 - On HTTP logs, `request.raw` is a keyword with `ignore_above: 256` on Elasticsearch and a string field on Solr, because values can exceed 255 bytes.
+- A median on the adapter floor does not show which engine is faster. The StackOverflow `type:question` row is the case where the median matches and the throughput does not.
 
 # Appendix: earlier measurements
 
-Indexing times in this appendix are earlier runs. Do not cite them against the table at the top. The geopoint section is the exception: its indexing figures are the 1 Dec comparison. The appendix is kept because the search races point at these indexes.
+Everything in this appendix is an earlier run. Do not cite it against the tables at the top. The appendix is kept so the older race ids stay with the writeups that produced them.
 
 # Geonames full-corpus comparison
 
@@ -572,8 +571,10 @@ is `timestamp:[1998-05-15T00:00:00Z TO 2027-01-01T00:00:00Z}`.
 
 # Geopoint full-corpus comparison
 
+Superseded by the 2 Dec tables at the top.
+
 60,844,404 PlanetOSM points. One index `osmgeopoints`, 1 shard, 0 replicas,
-bulk through the adapter, 8 clients. **Indexing numbers (same session, 2026-12-01):**
+bulk through the adapter, 8 clients. **Indexing numbers (1 Dec 2026, not the table at the top):**
 `location` is `solr.LatLonPointSpatialField` under the Luxir codec (2-D points
 stay on Lucene BKD via LuxirPointsFormat's delegate). Index-only; **not**
 force-merged. Queries were not rerun. Lab detail:

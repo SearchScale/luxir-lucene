@@ -211,6 +211,21 @@
         { "operation": "index-append", "clients": 8 },
         { "operation": "refresh" }
       ]
+    },
+    {
+      "name": "queries-only",
+      "description": "Search the NOAA index that is already committed, without force-merge.",
+      "default": false,
+      "schedule": [
+        { "operation": "range_field_big_range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_small_range", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_conjunction_big_range_small_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_conjunction_small_range_small_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_conjunction_small_range_big_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_conjunction_big_range_big_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_disjunction_small_range_small_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 },
+        { "operation": "range_field_disjunction_big_range_small_term_query", "clients": 8, "warmup-time-period": 10, "time-period": 30 }
+      ]
     }
   ]
 }

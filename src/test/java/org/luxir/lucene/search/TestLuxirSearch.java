@@ -1028,4 +1028,315 @@ public class TestLuxirSearch extends LuceneTestCase {
       }
     }
   }
+
+  /**
+   * Exhaustive differential test for bound-order leaf pruning & block skipping in field sorts:
+   * dense and sparse columns, ties, deletes, positive and negative floats/doubles, missing first/last/custom,
+   * match_all and filtered/term/range queries, with and without wantMatches.
+   */
+  public void testFieldSortsMatchLucene() throws Exception {
+    Random r = random();
+    int numDocs = atLeast(10000);
+    int buffered = r.nextBoolean() ? numDocs : 1200 + r.nextInt(3000);
+    boolean merges = r.nextBoolean();
+    Analyzer analyzer = new WhitespaceAnalyzer();
+    LuxirValueField.Type DOUBLE_SV = LONG;
+    try (Directory luxDir = dir(r.nextBoolean());
+        Directory lucDir = newDirectory();
+        IndexWriter lux = new IndexWriter(luxDir, config(analyzer, new LuxirCodec(), buffered, merges));
+        IndexWriter luc = new IndexWriter(lucDir, config(analyzer, Codec.getDefault(), buffered, merges))) {
+      for (int i = 0; i < numDocs; i++) {
+        Document a = new Document(), b = new Document();
+        String id = Integer.toString(i);
+        a.add(new StringField("id", id, Field.Store.YES));
+        b.add(new StringField("id", id, Field.Store.YES));
+        // dense long (many ties & wide range)
+        long dl = r.nextInt(10) == 0 ? 42L : (long) r.nextInt(50000) - 25000L;
+        a.add(new LuxirValueField("dlong", LONG, dl));
+        b.add(new LongPoint("dlong", dl));
+        b.add(new NumericDocValuesField("dlong", dl));
+        // dense int with heavy ties (only 5 values)
+        int dt = r.nextInt(5);
+        a.add(new LuxirValueField("dtie", INT, dt));
+        b.add(new IntPoint("dtie", dt));
+        b.add(new NumericDocValuesField("dtie", dt));
+        // dense positive float
+        float dpf = r.nextFloat() * 1000f;
+        a.add(new LuxirValueField("dpflt", FLOAT, dpf));
+        b.add(new FloatPoint("dpflt", dpf));
+        b.add(new NumericDocValuesField("dpflt", Float.floatToIntBits(dpf)));
+        // dense signed double (both negative and positive)
+        double dsd = (r.nextDouble() - 0.5) * 10000.0;
+        a.add(new LuxirValueField("dsdbl", DOUBLE_SV, dsd));
+        b.add(new DoublePoint("dsdbl", dsd));
+        b.add(new NumericDocValuesField("dsdbl", Double.doubleToLongBits(dsd)));
+        // sparse long (missing in ~25% of docs, and absent in one segment range)
+        if (i >= 1500 && r.nextInt(4) > 0) {
+          long sl = (long) r.nextInt(10000) - 5000L;
+          a.add(new LuxirValueField("slong", LONG, sl));
+          b.add(new LongPoint("slong", sl));
+          b.add(new NumericDocValuesField("slong", sl));
+        }
+        // sparse signed float
+        if (r.nextInt(4) > 0) {
+          float sf = (r.nextFloat() - 0.4f) * 500f;
+          a.add(new LuxirValueField("sflt", FLOAT, sf));
+          b.add(new FloatPoint("sflt", sf));
+          b.add(new NumericDocValuesField("sflt", Float.floatToIntBits(sf)));
+        }
+        // sparse string
+        if (r.nextInt(5) > 0) {
+          String k = "k" + r.nextInt(30);
+          a.add(new LuxirValueField("kind", KIND, k));
+          b.add(new StringField("kind", k, Field.Store.NO));
+          b.add(new SortedDocValuesField("kind", new BytesRef(k)));
+        }
+        String tag = "t" + r.nextInt(25);
+        a.add(new LuxirValueField("tag", KIND, tag));
+        b.add(new StringField("tag", tag, Field.Store.NO));
+        b.add(new SortedDocValuesField("tag", new BytesRef(tag)));
+        lux.addDocument(a);
+        luc.addDocument(b);
+      }
+      // Deletes (sometimes light, sometimes heavy to cover both live >= maxDoc/32 and < maxDoc/32)
+      int delCount = r.nextBoolean() ? numDocs / 20 : numDocs / 2;
+      for (int i = 0; i < delCount; i++) {
+        Term t = new Term("id", Integer.toString(r.nextInt(numDocs)));
+        lux.deleteDocuments(t);
+        luc.deleteDocuments(t);
+      }
+      lux.commit();
+      luc.commit();
+      try (DirectoryReader lr = DirectoryReader.open(luxDir);
+          DirectoryReader cr = DirectoryReader.open(lucDir)) {
+        assertEquals(lr.leaves().size(), cr.leaves().size());
+        IndexSearcher ls = new IndexSearcher(lr);
+        IndexSearcher cs = new IndexSearcher(cr);
+        ls.setQueryCache(null);
+        cs.setQueryCache(null);
+        SortField[] allSorts = new SortField[] {
+            new SortField("dlong", SortField.Type.LONG, false),
+            new SortField("dlong", SortField.Type.LONG, true),
+            new SortField("dtie", SortField.Type.INT, false),
+            new SortField("dtie", SortField.Type.INT, true),
+            new SortField("dpflt", SortField.Type.FLOAT, false),
+            new SortField("dpflt", SortField.Type.FLOAT, true),
+            new SortField("dsdbl", SortField.Type.DOUBLE, false),
+            new SortField("dsdbl", SortField.Type.DOUBLE, true),
+            new SortField("slong", SortField.Type.LONG, false, Long.MAX_VALUE),
+            new SortField("slong", SortField.Type.LONG, false, Long.MIN_VALUE),
+            new SortField("slong", SortField.Type.LONG, false, 0L),
+            new SortField("slong", SortField.Type.LONG, true, Long.MIN_VALUE),
+            new SortField("slong", SortField.Type.LONG, true, Long.MAX_VALUE),
+            new SortField("slong", SortField.Type.LONG, true, 0L),
+            new SortField("sflt", SortField.Type.FLOAT, false, Float.POSITIVE_INFINITY),
+            new SortField("sflt", SortField.Type.FLOAT, true, Float.NEGATIVE_INFINITY),
+            new SortField("sflt", SortField.Type.FLOAT, true, 7.5f),
+            new SortField("kind", SortField.Type.STRING, false, SortField.STRING_LAST),
+            new SortField("kind", SortField.Type.STRING, false, SortField.STRING_FIRST),
+            new SortField("kind", SortField.Type.STRING, true, SortField.STRING_FIRST),
+            new SortField("kind", SortField.Type.STRING, true, SortField.STRING_LAST),
+        };
+        Query[] queries = new Query[] {
+            MatchAllDocsQuery.INSTANCE,
+            new TermQuery(new Term("tag", "t0")),
+            new TermQuery(new Term("kind", "k3")),
+            LongPoint.newRangeQuery("dlong", -5000L, 5000L),
+        };
+        for (Query q : queries) {
+          for (SortField sf : allSorts) {
+            for (boolean wantMatches : new boolean[] {false, true}) {
+              List<Query> filters = r.nextInt(4) == 0
+                  ? List.of(new TermQuery(new Term("tag", "t" + r.nextInt(25))))
+                  : List.of();
+              int k = 1 + r.nextInt(30);
+              Query full = LuxirSearch.withFilters(q, filters);
+              TopDocs expected = cs.search(full, new TopFieldCollectorManager(new Sort(sf), k, Integer.MAX_VALUE));
+              LuxirSearch.Result res = LuxirSearch.topKSorted(ls, q, filters, sf, k, null, wantMatches);
+              String info = full + " sort=" + sf + " wantMatches=" + wantMatches + " k=" + k;
+              assertNotNull(info + ": " + LuxirSearch.whyNotNative(ls, q, filters), res);
+              assertEquals(info, expected.totalHits.value(), res.totalHits());
+              assertEquals(info, expected.scoreDocs.length, res.docs().length);
+              for (int j = 0; j < res.docs().length; j++) {
+                assertEquals(info + " rank " + j, expected.scoreDocs[j].doc, res.docs()[j]);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Exhaustive differential test for FloatPoint and DoublePoint IndexOrDocValuesQuery (op 16):
+   * single-valued (dense & sparse) and multi-valued, same-sign, unbounded below [* TO x],
+   * general zero-crossing [-20 TO *] and [-10 TO 10], -0.0 / +0.0 / +/-Inf / NaN,
+   * standalone, conjunctions with selective & broad terms (NOAA TRANGE patterns), and disjunctions.
+   */
+  public void testFloatDoubleColumnRangesMatchLucene() throws Exception {
+    Random r = random();
+    int numDocs = atLeast(12000);
+    int buffered = 2500;
+    Analyzer analyzer = new WhitespaceAnalyzer();
+    LuxirValueField.Type DOUBLE_SV = LONG;
+    LuxirValueField.Type FLOAT_MV = LuxirValueField.Type.number(4, DocValuesType.SORTED_NUMERIC, false);
+    try (Directory luxDir = new MMapDirectory(createTempDir());
+        Directory lucDir = newDirectory();
+        IndexWriter lux = new IndexWriter(luxDir, config(analyzer, new LuxirCodec(), buffered, false));
+        IndexWriter luc = new IndexWriter(lucDir, config(analyzer, Codec.getDefault(), buffered, false))) {
+      for (int i = 0; i < numDocs; i++) {
+        Document a = new Document(), b = new Document();
+        String id = Integer.toString(i);
+        a.add(new StringField("id", id, Field.Store.YES));
+        b.add(new StringField("id", id, Field.Store.YES));
+        // Country code: "US" (~35%), "JA" (~2%), others
+        int c = r.nextInt(100);
+        String cc = c < 35 ? "US" : (c < 37 ? "JA" : "C" + (c % 20));
+        a.add(new LuxirValueField("cc", KIND, cc));
+        b.add(new StringField("cc", cc, Field.Store.NO));
+        b.add(new SortedDocValuesField("cc", new BytesRef(cc)));
+
+        // Segment 0: only negative; segment 1: only positive; rest: mixed including -0.0, +0.0, +/-Inf, NaN
+        double tmin, tmax;
+        if (i < buffered) {
+          tmin = -40.0 + r.nextDouble() * 30.0; // [-40, -10)
+          tmax = tmin + r.nextDouble() * 9.0;   // < -1
+        } else if (i < 2 * buffered) {
+          tmin = 1.0 + r.nextDouble() * 25.0;
+          tmax = tmin + r.nextDouble() * 20.0;
+        } else {
+          int special = r.nextInt(500);
+          if (special == 0) { tmin = -0.0; tmax = +0.0; }
+          else if (special == 1) { tmin = Double.NEGATIVE_INFINITY; tmax = 5.0; }
+          else if (special == 2) { tmin = -5.0; tmax = Double.POSITIVE_INFINITY; }
+          else if (special == 3) { tmin = Double.NaN; tmax = Double.NaN; }
+          else {
+            tmin = -35.0 + r.nextDouble() * 75.0;
+            tmax = tmin + r.nextDouble() * 15.0;
+          }
+        }
+        // Dense single-valued doubles (TRANGE_gte = tmin, TRANGE_lte = tmax)
+        a.add(new LuxirValueField("tgte", DOUBLE_SV, tmin));
+        b.add(new DoublePoint("tgte", tmin));
+        b.add(new NumericDocValuesField("tgte", Double.doubleToLongBits(tmin)));
+        a.add(new LuxirValueField("tlte", DOUBLE_SV, tmax));
+        b.add(new DoublePoint("tlte", tmax));
+        b.add(new NumericDocValuesField("tlte", Double.doubleToLongBits(tmax)));
+
+        // Sparse single-valued float
+        if (r.nextInt(5) > 0) {
+          float fv = r.nextInt(200) == 0 ? -0.0f : (r.nextFloat() - 0.4f) * 100f;
+          a.add(new LuxirValueField("sflt", FLOAT, fv));
+          b.add(new FloatPoint("sflt", fv));
+          b.add(new NumericDocValuesField("sflt", Float.floatToIntBits(fv)));
+        }
+        // Multi-valued doubles and floats
+        int mv = r.nextInt(3);
+        for (int j = 0; j < mv; j++) {
+          double dv = (r.nextDouble() - 0.5) * 100.0;
+          a.add(new LuxirValueField("mdbl", DOUBLES, dv));
+          b.add(new DoublePoint("mdbl", dv));
+          b.add(new SortedNumericDocValuesField("mdbl", NumericUtils.doubleToSortableLong(dv)));
+          float fv = (r.nextFloat() - 0.5f) * 100f;
+          a.add(new LuxirValueField("mflt", FLOAT_MV, fv));
+          b.add(new FloatPoint("mflt", fv));
+          b.add(new SortedNumericDocValuesField("mflt", NumericUtils.floatToSortableInt(fv)));
+        }
+        lux.addDocument(a);
+        luc.addDocument(b);
+      }
+      for (int i = 0; i < numDocs / 25; i++) {
+        Term t = new Term("id", Integer.toString(r.nextInt(numDocs)));
+        lux.deleteDocuments(t);
+        luc.deleteDocuments(t);
+      }
+      lux.commit();
+      luc.commit();
+      try (DirectoryReader lr = DirectoryReader.open(luxDir);
+          DirectoryReader cr = DirectoryReader.open(lucDir)) {
+        assertEquals(lr.leaves().size(), cr.leaves().size());
+        IndexSearcher ls = new IndexSearcher(lr);
+        IndexSearcher cs = new IndexSearcher(cr);
+        ls.setQueryCache(null);
+        cs.setQueryCache(null);
+
+        java.util.function.BiFunction<String, double[], Query> dblRange = (f, b) -> new IndexOrDocValuesQuery(
+            DoublePoint.newRangeQuery(f, b[0], b[1]), DoublePoint.newRangeQuery(f, b[0], b[1]));
+        java.util.function.BiFunction<String, double[], Query> mvDblRange = dblRange;
+        java.util.function.BiFunction<String, float[], Query> fltRange = (f, b) -> new IndexOrDocValuesQuery(
+            FloatPoint.newRangeQuery(f, b[0], b[1]), FloatPoint.newRangeQuery(f, b[0], b[1]));
+        java.util.function.BiFunction<String, float[], Query> mvFltRange = fltRange;
+
+        Query bigRange = new BooleanQuery.Builder()
+            .add(dblRange.apply("tgte", new double[] {Double.NEGATIVE_INFINITY, 30.0}), BooleanClause.Occur.MUST)
+            .add(dblRange.apply("tlte", new double[] {0.0, Double.POSITIVE_INFINITY}), BooleanClause.Occur.MUST)
+            .build();
+        Query smallRange = new BooleanQuery.Builder()
+            .add(dblRange.apply("tgte", new double[] {Double.NEGATIVE_INFINITY, -10.0}), BooleanClause.Occur.MUST)
+            .add(dblRange.apply("tlte", new double[] {-20.0, Double.POSITIVE_INFINITY}), BooleanClause.Occur.MUST)
+            .build();
+        Query ja = new TermQuery(new Term("cc", "JA"));
+        Query us = new TermQuery(new Term("cc", "US"));
+
+        List<Query> cases = List.of(
+            bigRange,
+            smallRange,
+            new BooleanQuery.Builder().add(ja, BooleanClause.Occur.MUST).add(bigRange, BooleanClause.Occur.MUST).build(),
+            new BooleanQuery.Builder().add(ja, BooleanClause.Occur.MUST).add(smallRange, BooleanClause.Occur.MUST).build(),
+            new BooleanQuery.Builder().add(us, BooleanClause.Occur.MUST).add(smallRange, BooleanClause.Occur.MUST).build(),
+            new BooleanQuery.Builder().add(us, BooleanClause.Occur.MUST).add(bigRange, BooleanClause.Occur.MUST).build(),
+            new BooleanQuery.Builder().add(ja, BooleanClause.Occur.SHOULD).add(smallRange, BooleanClause.Occur.SHOULD).build(),
+            new BooleanQuery.Builder().add(ja, BooleanClause.Occur.SHOULD).add(bigRange, BooleanClause.Occur.SHOULD).build(),
+            // Individual edge ranges: -0.0, +0.0, zero-crossing bounded, negative-only, positive-only, empty, full
+            dblRange.apply("tgte", new double[] {-0.0, +0.0}),
+            dblRange.apply("tgte", new double[] {-15.0, 15.0}),
+            dblRange.apply("tlte", new double[] {-20.0, Double.POSITIVE_INFINITY}),
+            dblRange.apply("tgte", new double[] {Double.NEGATIVE_INFINITY, -10.0}),
+            dblRange.apply("tgte", new double[] {Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY}),
+            dblRange.apply("tgte", new double[] {10.0, -10.0}),
+            // Sparse single-valued float + conjunctions
+            fltRange.apply("sflt", new float[] {-25f, 25f}),
+            fltRange.apply("sflt", new float[] {Float.NEGATIVE_INFINITY, 10f}),
+            fltRange.apply("sflt", new float[] {-10f, Float.POSITIVE_INFINITY}),
+            fltRange.apply("sflt", new float[] {-30f, -5f}),
+            new BooleanQuery.Builder().add(us, BooleanClause.Occur.MUST)
+                .add(fltRange.apply("sflt", new float[] {-15f, 15f}), BooleanClause.Occur.MUST).build(),
+            // Multi-valued doubles and floats
+            mvDblRange.apply("mdbl", new double[] {-10.0, 10.0}),
+            mvDblRange.apply("mdbl", new double[] {-40.0, -5.0}),
+            new BooleanQuery.Builder().add(us, BooleanClause.Occur.MUST)
+                .add(mvDblRange.apply("mdbl", new double[] {-20.0, 20.0}), BooleanClause.Occur.MUST).build(),
+            mvFltRange.apply("mflt", new float[] {-10f, 10f}),
+            new BooleanQuery.Builder().add(ja, BooleanClause.Occur.MUST)
+                .add(mvFltRange.apply("mflt", new float[] {-25f, 25f}), BooleanClause.Occur.MUST).build()
+        );
+        for (Query q : cases) {
+          // Verify exact count + top-k + wantMatches
+          TopDocs expected = cs.search(q, new TopScoreDocCollectorManager(20, Integer.MAX_VALUE));
+          LuxirSearch.Result res = LuxirSearch.topK(ls, q, List.of(), 20, Integer.MAX_VALUE, null, false);
+          assertNotNull(q + ": " + LuxirSearch.whyNotNative(ls, q, List.of()), res);
+          assertEquals("totalHits for " + q, expected.totalHits.value(), res.totalHits());
+          assertEquals("topK len for " + q, expected.scoreDocs.length, res.docs().length);
+          // Also verify full match bitset equality
+          LuxirSearch.Result withBits = LuxirSearch.topK(ls, q, List.of(), 0, Integer.MAX_VALUE, null, true);
+          assertNotNull(q.toString(), withBits);
+          assertEquals("bits totalHits for " + q, expected.totalHits.value(), withBits.totalHits());
+          FixedBitSet wantBits = new FixedBitSet(cr.maxDoc());
+          cs.search(q, new org.apache.lucene.search.CollectorManager<org.apache.lucene.search.SimpleCollector, Void>() {
+            @Override
+            public org.apache.lucene.search.SimpleCollector newCollector() {
+              return new org.apache.lucene.search.SimpleCollector() {
+                int base;
+                @Override protected void doSetNextReader(LeafReaderContext ctx) { base = ctx.docBase; }
+                @Override public void collect(int doc) { wantBits.set(base + doc); }
+                @Override public org.apache.lucene.search.ScoreMode scoreMode() { return org.apache.lucene.search.ScoreMode.COMPLETE_NO_SCORES; }
+              };
+            }
+            @Override public Void reduce(java.util.Collection<org.apache.lucene.search.SimpleCollector> collectors) { return null; }
+          });
+          assertEquals("exact doc set for " + q, wantBits, withBits.matches());
+        }
+      }
+    }
+  }
 }

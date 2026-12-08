@@ -61,6 +61,8 @@
 #include "luxir/query/Query.h"
 #include "luxir/query/TermInSetQuery.h"
 #include "luxir/query/TermQuery.h"
+#include "luxir/reader/CatalogRange.h"
+#include "luxir/store/IndexFormat.h"
 #include "luxir/reader/DfaIntersectEnum.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/IntColReader.h"
@@ -68,10 +70,12 @@
 #include "luxir/reader/PointsReader.h"
 #include "luxir/reader/PosEnum.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/reader/SegmentCore.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/schema/FieldType.h"
 #include "luxir/schema/Schema.h"
+#include "luxir/schema/SchemaBinding.h"
 #include "luxir/search/Collector.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/IndexReader.h"
@@ -121,29 +125,40 @@ class RegionFile final : public InputFile {
 public:
   RegionFile(const char* start, size_t len) : start(start), len(len) {}
   size_t size() override { return len; }
-  std::string_view read() override { return {start, len}; }
-  InputStream getInputStream() override { return InputStream(start, start + len); }
+  bool holdsFree() const override { return true; }
+  HeldRange acquire(ByteRange range) override {
+    if (range.offset > len || range.length > len - range.offset) {
+      throw std::out_of_range("lxl: region read past end");
+    }
+    return {start + range.offset, range.length};
+  }
 };
 
+// Caller-owned segment bytes, plus any schema file published into the directory.
 class RegionDir final : public Directory {
-  std::map<std::string, std::shared_ptr<InputFile>, std::less<>> files;
+  struct Entry {
+    std::shared_ptr<InputFile> file;
+    std::unique_ptr<char[]> owned;
+    std::string version;
+  };
+  std::map<std::string, Entry, std::less<>> files;
+  uint64_t nextVersion = 0;
 
   [[noreturn]] static void readOnly() { throw std::logic_error("lxl: read-only directory"); }
 
 public:
   void add(std::string name, const char* data, size_t len) {
-    files.emplace(std::move(name), std::make_shared<RegionFile>(data, len));
+    files.insert_or_assign(std::move(name), Entry{std::make_shared<RegionFile>(data, len), nullptr, {}});
   }
   void listFiles(std::vector<FileInfo>& target) override {
-    for (auto& [name, f] : files) target.push_back({name, (uint64_t)f->size()});
+    for (auto& [name, e] : files) target.push_back({name, (uint64_t)e.file->size()});
   }
-  std::shared_ptr<InputFile> openFile(std::string_view name, bool) override {
+  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions) override {
     auto it = files.find(name);
-    return it == files.end() ? nullptr : it->second;
+    return it == files.end() ? nullptr : it->second.file;
   }
-  // The region's bytes, hashed as Luxir's RAM directory does (Lucene verifies its own files).
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool) override {
-    auto file = openFile(name, false);
+    auto file = openFile(name, {});
     if (!file) return nullptr;
     class RegionChecksumReader final : public ChecksumReader {
       std::shared_ptr<InputFile> file;
@@ -153,7 +168,8 @@ public:
       uint64_t size() const override { return file->size(); }
       std::shared_ptr<InputFile> map() override { return file; }
       FileCheck checksum(const std::function<void(size_t)>& progress) override {
-        auto data = file->read();
+        auto hold = file->acquire({0, file->size()});
+        auto data = hold.bytes();
         if (progress) progress(data.size());
         return {(uint64_t)data.size(), XXH3_64bits(data.data(), data.size())};
       }
@@ -161,14 +177,35 @@ public:
     return std::make_shared<RegionChecksumReader>(std::move(file));
   }
   std::unique_ptr<File> createFile(const std::string_view) override { readOnly(); }
-  bool deleteFile(const std::string_view) override { readOnly(); }
+  bool deleteFile(const std::string_view name) override { return files.erase(std::string(name)) != 0; }
+  void deleteDurably(std::span<const std::string> names) override {
+    for (const auto& name : names) files.erase(name);
+  }
   void finishFile(File&) override { readOnly(); }
-  void renameFile(std::string_view, std::string_view) override { readOnly(); }
-  void clear() override { readOnly(); }
+  std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes,
+                                                PublishCondition condition) override {
+    if (condition.mode == PublishMode::CREATE_ONLY && files.contains(name)) return {};
+    auto owned = std::make_unique<char[]>(bytes.size());
+    if (!bytes.empty()) std::memcpy(owned.get(), bytes.data(), bytes.size());
+    auto file = std::make_shared<RegionFile>(owned.get(), bytes.size());
+    auto version = std::to_string(++nextVersion);
+    files.insert_or_assign(std::string(name), Entry{std::move(file), std::move(owned), version});
+    return version;
+  }
+  std::optional<Publication> readPublished(std::string_view name) override {
+    auto it = files.find(name);
+    if (it == files.end()) return {};
+    auto hold = it->second.file->acquire({0, it->second.file->size()});
+    auto data = hold.bytes();
+    return Publication{std::string(data.data(), data.size()), it->second.version};
+  }
+  void sync(std::span<const std::string>) override {}
+  void clear() override { files.clear(); }
   void linkFile(Directory&, std::string_view) override { readOnly(); }
 };
 
 constexpr uint64_t SEG_ID = 0;
+constexpr uint64_t CREATOR_EPOCH = 0;
 
 // The name Luxir's schema indexes a native text field under, as LuxirTextField.schemaName (Java)
 // maps it: itself when Luxir can hold it (ASCII letters first, then letters, digits and single
@@ -192,14 +229,13 @@ std::string schemaName(std::string_view field) {
 
 // A field's header in `pr` (decoded once and kept by the reader), or none. Fields are found by
 // their own name, else (native text fields) by their schema name.
-std::optional<SegFieldInfo> findField(PostingsReader& pr, std::string_view name) {
-  const PostingsReader::Field* field = pr.fieldInfo(name);
+const DecodedFieldRecord* findField(PostingsReader& pr, std::string_view name) {
+  const DecodedFieldRecord* field = pr.fieldInfo(name);
   if (field == nullptr) {
     std::string indexed = schemaName(name);
     if (indexed != name) field = pr.fieldInfo(indexed);
   }
-  if (field == nullptr) return std::nullopt;
-  return SegFieldInfo(*field);
+  return field;
 }
 
 }  // namespace
@@ -292,12 +328,12 @@ struct lxl_writer {
   std::vector<std::shared_ptr<InputFile>> files;
 
   explicit lxl_writer(int32_t maxDoc) {
-    ownPw = std::make_unique<PostingsWriter>(dir, SEG_ID, maxDoc);
+    ownPw = std::make_unique<PostingsWriter>(dir, SEG_ID, CREATOR_EPOCH, maxDoc);
     pw = ownPw.get();
   }
 
   explicit lxl_writer(std::shared_ptr<Schema> schema) {
-    inverter = std::make_unique<Inverter>(dir, SEG_ID, std::move(schema));
+    inverter = std::make_unique<Inverter>(dir, SEG_ID, CREATOR_EPOCH, std::move(schema));
     inverter->updateVersions(BIRTH_VERSION);
     pw = &inverter->getPostingsWriter();
   }
@@ -315,22 +351,13 @@ PackedTerm packTerm(std::array<char, PackedTerm::MAX_BYTES>& buf, std::string_vi
 
 // NormsWriter::prepare/writeValues, fed from arrays instead of indexing streams.
 void prepareNorms(lxl_writer& w, const int32_t* docs, const uint8_t* values, int32_t n) {
-  auto& fi = *w.fi;
   auto& prepared = w.prepared;
-  int32_t maxDoc = w.pw->getMaxDoc();
-  prepared = NormsWriter::PreparedNorms();
-  prepared.docsWithField = n;
+  int32_t maxDoc = w.pw->getMaxDoc(SpaceOrdinal::ROOT);
+  prepared = {};
+  prepared.presence = {n, {}};
   prepared.maxDoc = maxDoc;
-  fi.numValues = n;
   w.normDocs.assign(docs, docs + n);
-  if (n == 0) {
-    fi.docsWithField = 0;
-    fi.docsWithFieldEndLoc = {0, 0};
-    fi.normsFormat = SegFieldInfo::NORMS_NONE;
-    fi.normsLoc = {0, 0};
-    fi.normsLen = 0;
-    return;
-  }
+  if (n == 0) return;
   prepared.flat = useDocIdIndexing(n, maxDoc);
   auto* bytes = (uint8_t*)w.pool.alloc((size_t)n);
   std::memcpy(bytes, values, (size_t)n);
@@ -347,7 +374,6 @@ void prepareNorms(lxl_writer& w, const int32_t* docs, const uint8_t* values, int
     char* bitsetBytes = w.pool.alloc(bitsetLen, screaming::BitSet::BLOCK_ALIGN);
     tempFile.copyTo(bitsetBytes);
     prepared.docsBitset.set(bitsetBytes + bitsetLen);
-    prepared.hasBitset = true;
 
     auto outPtr = w.pw->getOutputStream();
     OutputStream& out = *outPtr;
@@ -355,28 +381,22 @@ void prepareNorms(lxl_writer& w, const int32_t* docs, const uint8_t* values, int
     size_t pad = (screaming::BitSet::BLOCK_ALIGN - (out.size() & (screaming::BitSet::BLOCK_ALIGN - 1)))
                  & (screaming::BitSet::BLOCK_ALIGN - 1);
     if (pad > 0) out.write(zeros, pad);
+    auto start = outPtr.pos();
     out.write(bitsetBytes, bitsetLen);
-    fi.docsWithField = n;
-    fi.docsWithFieldEndLoc = out.slocation();
-  } else {
-    fi.docsWithField = n;
-    fi.docsWithFieldEndLoc = {0, 0};
+    auto slice = w.pw->finishStream(std::move(outPtr));
+    prepared.presence = {n, slice.subSlice(start, bitsetLen)};
   }
 }
 
-void writeNorms(lxl_writer& w) {
-  auto& fi = *w.fi;
+std::optional<field_parts::Norms> writeNorms(lxl_writer& w) {
   auto& prepared = w.prepared;
   int32_t maxDoc = prepared.maxDoc;
-  int32_t n = prepared.docsWithField;
-  if (n == 0) return;
+  int32_t n = prepared.presence.docsWithField;
+  if (n == 0) return {};
   auto outPtr = w.pw->getOutputStream();
   OutputStream& out = *outPtr;
-  fi.normsLoc = seg_location(out.streamNumber, out.size());
   if (prepared.flat) {
-    fi.normsFormat = SegFieldInfo::NORMS_FLAT;
-    fi.normsLen = maxDoc;
-    if (!prepared.hasBitset) {
+    if (!prepared.presence.bitmap) {
       out.write((const char*)prepared.ordinalNorms.data(), (size_t)maxDoc);
     } else {
       static const char zeroes[4096] = {};
@@ -397,10 +417,11 @@ void writeNorms(lxl_writer& w) {
       zero((int64_t)maxDoc - next);
     }
   } else {
-    fi.normsFormat = SegFieldInfo::NORMS_SPARSE;
-    fi.normsLen = n;
     out.write((const char*)prepared.ordinalNorms.data(), (size_t)n);
   }
+  auto mode = prepared.flat ? field_parts::NormsMode::FLAT : field_parts::NormsMode::SPARSE;
+  auto slice = w.pw->finishStream(std::move(outPtr));
+  return field_parts::Norms{slice.location, mode};
 }
 
 }  // namespace
@@ -421,13 +442,13 @@ int32_t lxl_writer_start_field(lxl_writer* w, const char* name, int32_t name_len
   return guarded([&] {
     if (w->tw) return fail("lxl: previous field not ended");
     // under the name native flush indexes text with, so every segment agrees (see schemaName)
-    auto& fi = w->pw->addField(schemaName(std::string_view(name, (size_t)name_len)));
-    fi.type = FieldType::TEXT;
-    fi.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+    auto& fi = w->pw->addField(SpaceOrdinal::ROOT, schemaName(std::string_view(name, (size_t)name_len)));
+    fi.header.type = FieldType::TEXT;
+    fi.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
     w->fi = &fi;
     prepareNorms(*w, norm_docs, norm_values, num_norms);
     w->tw = std::make_unique<TextWriter>(*w->pw);
-    w->tw->startField(&fi);
+    w->tw->startField(SpaceOrdinal::ROOT, fi);
     w->tw->setNorms(w->prepared.textView());
     return 0;
   });
@@ -476,9 +497,13 @@ int32_t lxl_writer_end_field(lxl_writer* w) {
   return guarded([&] {
     if (!w->tw) return fail("lxl: no field started");
     if (w->inTerm) return fail("lxl: term not ended");
-    w->tw->endField();
+    auto terms = w->tw->endField();
     w->tw.reset();
-    writeNorms(*w);
+    if (w->prepared.presence.docsWithField > 0) {
+      w->fi->setPostings(std::move(terms));
+      w->fi->setPresence(w->prepared.presence);
+      if (auto norms = writeNorms(*w)) w->fi->setNorms(*norms);
+    }
     w->fi = nullptr;
     return 0;
   });
@@ -491,7 +516,12 @@ int32_t lxl_writer_finish(lxl_writer* w) {
     if (w->inverter) {
       w->inverter->flush(&w->names);
     } else {
-      if (w->stored) w->stored->finish(w->pw->getMaxDoc());
+      if (w->stored) {
+        if (auto stored = w->stored->finish(w->pw->getMaxDoc(SpaceOrdinal::ROOT))) {
+          w->pw->addStoredField(SpaceOrdinal::ROOT, Postings::STORED_DEFAULT_RESOURCE,
+                                w->pw->getMaxDoc(SpaceOrdinal::ROOT), *stored);
+        }
+      }
       VersionRunBuilder births;
       births.add(0, BIRTH_VERSION);
       w->pw->writeVersionRuns(births);
@@ -500,8 +530,9 @@ int32_t lxl_writer_finish(lxl_writer* w) {
     // Luxir writes a segment for any documents, even with no fields; the codec reads no files as
     // "nothing stored here", so a segment without fields is dropped.
     if (!w->names.empty()) {
-      w->finished = PostingsReader::create(w->dir, SEG_ID);
-      if (w->finished->numFields() == 0) {
+      auto core = SegmentCore::create(w->dir, SEG_ID, CREATOR_EPOCH);
+      if (core) w->finished = std::shared_ptr<PostingsReader>(core, &core->rootReader());
+      if (!w->finished || w->finished->numFields() == 0) {
         w->finished.reset();
         w->names.clear();
       }
@@ -518,7 +549,8 @@ int32_t lxl_writer_finish(lxl_writer* w) {
 int32_t lxl_writer_file(lxl_writer* w, int32_t i, const char** name, const uint8_t** data,
                         int64_t* len) {
   if (i < 0 || (size_t)i >= w->files.size()) return fail("lxl: file index out of range");
-  auto bytes = w->files[(size_t)i]->read();
+  auto hold = w->files[(size_t)i]->acquire({0, w->files[(size_t)i]->size()});
+  auto bytes = hold.bytes();
   *name = w->names[(size_t)i].c_str();
   *data = (const uint8_t*)bytes.data();
   *len = (int64_t)bytes.size();
@@ -621,18 +653,22 @@ int32_t lxl_writer_set_max_doc(lxl_writer* w, int32_t max_doc) {
 int32_t lxl_writer_field_stats(lxl_writer* w, const char* name, int32_t len, int64_t* stats) {
   return guarded([&] {
     if (w->files.empty()) return fail("lxl: writer not finished");
-    if (!w->finished) w->finished = PostingsReader::create(w->dir, SEG_ID);
+    if (!w->finished) {
+      auto core = SegmentCore::create(w->dir, SEG_ID, CREATOR_EPOCH);
+      if (!core) return fail("lxl: segment files missing");
+      w->finished = std::shared_ptr<PostingsReader>(core, &core->rootReader());
+    }
     auto found = findField(*w->finished, std::string_view(name, (size_t)len));
     if (!found) return 0;
-    const SegFieldInfo& info = *found;
-    stats[0] = info.nTerms;
-    stats[1] = info.docsWithField;
-    stats[2] = info.sumDocFreq;
-    stats[3] = info.sumTotalTermFreq;
-    if (info.normsFormat != SegFieldInfo::NORMS_NONE) {
+    const auto& totals = found->indexedTotals();
+    stats[0] = totals.numTerms;
+    stats[1] = found->docsWithField;
+    stats[2] = totals.sumDocFreq;
+    stats[3] = totals.sumTotalTermFreq;
+    if (found->norms()) {
       // Lucene's docCount: docs with a term. The inverter counts every doc given the field, text
       // without tokens too, whose norm is 0.
-      NormsReader norms(*w->finished, info);
+      NormsReader norms(*w->finished, *found);
       int64_t withTokens = 0;
       if (const uint8_t* flat = norms.flatBase()) {
         for (int32_t d = 0; d < w->finished->maxDoc(); d++) withTokens += flat[d] != 0;
@@ -652,38 +688,81 @@ int32_t lxl_writer_field_stats(lxl_writer* w, const char* name, int32_t len, int
 
 // A Luxir reader over segments we opened ourselves: a manifest naming them (no files, so
 // nothing is opened or verified) plus the open readers it shares.
-std::shared_ptr<IndexReader> openIndex(const std::vector<std::shared_ptr<PostingsReader>>& readers,
-                                       const std::vector<uint64_t>& segIds) {
-  // No fields or suffix templates: each field's type is what its segments persisted. Luxir's default
-  // schema would type fields by name ("*_s" a string, "*_i" an int, ...), which a Solr schema need not
-  // follow: a text field named "title_s" would fail every query.
-  static const std::shared_ptr<Schema> schema = Schema::fromProto(api::SchemaDef{});
-  static RegionDir noFiles;
-  std::pmr::monotonic_buffer_resource arena;
-  std::vector<api::SegmentInfo> segs(readers.size());
-  CommitSnapshot snapshot{};
-  for (size_t i = 0; i < readers.size(); i++) {
-    segs[i].seg_id = segIds[i];
-    segs[i].max_doc = readers[i]->maxDoc();
+struct ListedFile {
+  std::string name;
+  uint64_t size = 0;
+  uint64_t xxh3 = 0;
+};
+
+std::vector<ListedFile> listHashedFiles(Directory& dir) {
+  std::vector<Directory::FileInfo> infos;
+  dir.listFiles(infos);
+  std::vector<ListedFile> out;
+  out.reserve(infos.size());
+  for (const auto& info : infos) {
+    auto file = dir.openFile(info.name);
+    if (!file) continue;
+    auto hold = file->acquire({0, file->size()});
+    auto body = hold.bytes();
+    out.push_back({info.name, (uint64_t)body.size(), XXH3_64bits(body.data(), body.size())});
+  }
+  return out;
+}
+
+api::CatalogRange hashedCatalog(SegmentCore& core) {
+  auto range = core.catalogRange();
+  if (range.xxh3) return catalogRangeToManifest(range);
+  auto bytes = core.slice({{Postings::PRIMARY_FILE, range.offset}, range.length}, ReadClass::METADATA);
+  return {range.offset, range.length, XXH3_64bits(bytes.data(), bytes.size())};
+}
+
+// Opens an IndexReader over cores whose files already live in `dir` under their own segment names.
+// The schema carries no fields: each field's type is what its segment persisted. Luxir's default
+// schema would type fields by name ("*_s" a string, "*_i" an int), which a Solr schema need not follow.
+std::shared_ptr<IndexReader> openIndex(Directory& dir, const std::vector<std::shared_ptr<SegmentCore>>& cores) {
+  static const std::shared_ptr<Schema> schema = [] {
+    auto s = Schema::fromProto(api::SchemaDef{});
+    s->binding.version.local = 1;
+    s->binding.version.epoch = 1;
+    return s;
+  }();
+  static const std::string schemaFile = SchemaBinding::fileName(schema->binding.version);
+  static const std::string incarnation = "lxl";
+  auto listed = listHashedFiles(dir);
+  std::vector<api::SegmentInfo> segs(cores.size());
+  std::vector<std::vector<api::FileDescriptor>> files(cores.size());
+  for (size_t i = 0; i < cores.size(); i++) {
+    auto& core = *cores[i];
+    auto prefix = Postings::getIndexFileNamePrefix(core.id(), core.epoch());
+    for (const auto& file : listed) {
+      if (file.name.starts_with(prefix)) files[i].push_back({file.name, file.size, file.xxh3});
+    }
+    segs[i].catalog = hashedCatalog(core);
+    segs[i].creator_epoch = core.epoch();
+    segs[i].seg_id = core.id();
+    segs[i].max_doc = core.rootReader().maxDoc();
     segs[i].live_docs = segs[i].max_doc;
-    snapshot.openReaders.push_back(readers[i]);
+    segs[i].files = files[i];
   }
   api::IndexInfo info;
-  info.schema = schema->storedInfo(arena);
-  info.schema_gen = schema->gen_;
-  info.incarnation = "lxl";
+  info.version = IndexFormat::VERSION;
+  info.schema = schema->binding.wire();
+  info.schema_file = {schemaFile, 0, 0};
+  info.incarnation = incarnation;
   info.segments = segs;
   auto bytes = std::make_shared<std::vector<std::byte>>();
   if (!api::encode(info, *bytes)) throw std::runtime_error("lxl: manifest encode failed");
+  CommitSnapshot snapshot{};
   snapshot.bytes = std::move(bytes);
   snapshot.schema = schema;
-  return std::make_shared<IndexReader>(noFiles, snapshot);
+  return std::make_shared<IndexReader>(dir, snapshot);
 }
 
 struct lxl_reader {
   RegionDir dir;
-  std::shared_ptr<PostingsReader> postings;
-  std::shared_ptr<IndexReader> index;  // one-segment view for query execution
+  std::shared_ptr<SegmentCore> core;
+  std::shared_ptr<PostingsReader> postings;  // aliases core
+  std::shared_ptr<IndexReader> index;        // one-segment view for query execution
 };
 
 extern "C" {
@@ -696,9 +775,10 @@ lxl_reader* lxl_reader_open(int32_t num_files, const char* const* names,
       if (((uintptr_t)data[i] & 7) != 0) throw std::invalid_argument("lxl: region not 8-byte aligned");
       r->dir.add(names[i], (const char*)data[i], (size_t)lens[i]);
     }
-    r->postings = PostingsReader::create(r->dir, SEG_ID);
-    if (!r->postings) throw std::runtime_error("lxl: segment files missing");
-    r->index = openIndex({r->postings}, {SEG_ID});
+    r->core = SegmentCore::create(r->dir, SEG_ID, CREATOR_EPOCH);
+    if (!r->core) throw std::runtime_error("lxl: segment files missing");
+    r->postings = std::shared_ptr<PostingsReader>(r->core, &r->core->rootReader());
+    r->index = openIndex(r->dir, {r->core});
     return r.release();
   });
 }
@@ -709,9 +789,8 @@ int32_t lxl_reader_norms(lxl_reader* r, const char* name, int32_t name_len, uint
   return guarded([&] {
     auto found = findField(*r->postings, std::string_view(name, (size_t)name_len));
     if (!found) return 0;
-    const SegFieldInfo& info = *found;
-    if (info.normsFormat == SegFieldInfo::NORMS_NONE) return 0;
-    NormsReader norms(*r->postings, info);
+    if (!found->norms()) return 0;
+    NormsReader norms(*r->postings, *found);
     if (const uint8_t* flat = norms.flatBase()) {
       std::memcpy(out, flat, (size_t)r->postings->maxDoc());
       return 1;
@@ -738,7 +817,7 @@ int32_t lxl_reader_field_alias(lxl_reader* r, const char* name, int32_t name_len
 
 struct lxl_terms {
   MemPool pool;
-  SegFieldInfo info;
+  const DecodedFieldRecord* info = nullptr;
   std::unique_ptr<TermsEnum> te;
   bool positioned = false;
   bool exhausted = false;
@@ -764,8 +843,8 @@ lxl_terms* lxl_terms_new(lxl_reader* r, const char* field, int32_t field_len) {
     auto found = findField(*r->postings, std::string_view(field, (size_t)field_len));
     if (!found) return nullptr;
     auto t = std::make_unique<lxl_terms>();
-    t->info = *found;
-    t->te = std::make_unique<TermsEnum>(t->pool, *r->postings, t->info);
+    t->info = found;
+    t->te = std::make_unique<TermsEnum>(t->pool, *r->postings, *t->info);
     return t.release();
   });
 }
@@ -822,7 +901,7 @@ int32_t lxl_terms_seek(lxl_terms* t, const uint8_t* target, int32_t target_len, 
 
 int32_t lxl_terms_seek_ord(lxl_terms* t, int64_t ord, uint8_t* term_out, int64_t* stats) {
   return guarded([&] {
-    if (ord < 0 || ord >= t->info.nTerms) return fail("lxl: term ordinal out of range");
+    if (ord < 0 || ord >= t->info->indexedTotals().numTerms) return fail("lxl: term ordinal out of range");
     t->te->seekOrd(ord);
     t->positioned = true;
     t->exhausted = false;
@@ -1597,13 +1676,13 @@ public:
       return targetPool.make<BitsetQuery::Supplier>(*set, segment.maxDoc(), score, needsScores());
     }
 
-    Query::Scorer* createScorer(luxir::MemPool& targetPool, luxir::IndexReader::Segment& segment) override {
+    Query::Scorer* createScorerImpl(luxir::MemPool& targetPool, luxir::IndexReader::Segment& segment) override {
       BitDocSet* set = query.table->get(query.slot, segment.ord);
       if (set == nullptr || set->card() == 0) return nullptr;
       return targetPool.make<BitsetQuery::Scorer>(set->bits(), score);
     }
 
-    CountShortcut countShortcut(IndexReader::Segment& segment, DocSet* domain) override {
+    CountShortcut countShortcutImpl(IndexReader::Segment& segment, DocSet* domain) override {
       BitDocSet* set = query.table->get(query.slot, segment.ord);
       return countBound(segment, domain, set == nullptr ? 0 : (int64_t)set->card(), CountHow::METADATA);
     }
@@ -1685,10 +1764,11 @@ public:
       if (e == nullptr) return nullptr;
       auto info = findField(*e->store, e->column);
       if (!info) return nullptr;
-      auto* segInfo = targetPool.make<SegFieldInfo>(*info);
-      auto* reader = targetPool.make<IntColReader>(*e->store, *segInfo);
+      auto* reader = targetPool.make<IntColReader>(*e->store, *info);
       if (reader->numValues() == 0) return nullptr;
-      int64_t colMin = reader->getMin(), colMax = reader->getMax();
+      const auto* bounds = info->scalarBounds();
+      if (bounds == nullptr || bounds->empty()) return nullptr;
+      int64_t colMin = bounds->min, colMax = bounds->max;
       auto& pred = query.predicate;
       if (colMax < pred.getLo() || pred.getHi() < colMin) return nullptr;
       std::optional<NumColumnFormat::LeafMeta::RangeSummary> summary;  // without points, as NumericPredicateQuery prices it
@@ -1711,7 +1791,7 @@ public:
         pointRanges = stored.first(n);
         for (const auto& r : pointRanges) pointValueCount += r.end - r.begin;
         uint64_t docCost = pointValueCount;
-        if (reader->multiValued()) docCost = std::min<uint64_t>(docCost, reader->docsWithValue());
+        if (reader->multiValued()) docCost = std::min<uint64_t>(docCost, reader->docsWithField());
         cost = (int64_t)docCost;
         matchState = pointValueCount == 0 ? Query::MatchState::EMPTY : Query::MatchState::NONEMPTY;
       } else {
@@ -1722,40 +1802,40 @@ public:
         int64_t possible = reader->numValues() - summary->outside;
         int64_t estimate = pred.isExactSet() ? possible
             : summary->insideLower + (possible - summary->insideLower + 1) / 2;
-        cost = std::min<int64_t>(estimate, reader->docsWithValue());
+        cost = std::min<int64_t>(estimate, reader->docsWithField());
         matchState = possible == 0 ? Query::MatchState::EMPTY
                      : summary->insideLower > 0 ? Query::MatchState::NONEMPTY
                                                 : Query::MatchState::UNKNOWN;
       }
-      exactCounts[(size_t)segment.ord] = allMatch ? reader->docsWithValue()
+      exactCounts[(size_t)segment.ord] = allMatch ? reader->docsWithField()
           : points != nullptr && !reader->multiValued() ? (int64_t)pointValueCount : -1;
       return targetPool.make<NumericPredicateQuery::Weight::Supplier>(*inner, targetPool, segment, *reader, summary,
                                                                      cost, matchState, allMatch, points, pointRanges,
-                                                                     pointValueCount);
+                                                                     pointValueCount, std::nullopt);
     }
 
     // The inner weight would look for the column in the reader's segments, where it is not (it
     // lives in the doc-values store), and count every range as empty: answer from the column's
     // header, or from what its supplier found, and never send a count to that supplier.
-    CountShortcut countShortcut(IndexReader::Segment& segment, DocSet* domain) override {
+    CountShortcut countShortcutImpl(IndexReader::Segment& segment, DocSet* domain) override {
       const ColumnTable::Entry* e = query.table->get(query.slot, segment.ord);
       if (e == nullptr) return {0, CountHow::METADATA};
       if (exactCounts[(size_t)segment.ord] >= 0) {
         return countBound(segment, domain, exactCounts[(size_t)segment.ord], CountHow::METADATA);
       }
-      const PostingsReader::Field* field = e->store->fieldInfo(e->column);
+      const DecodedFieldRecord* field = e->store->fieldInfo(e->column);
       auto& pred = query.predicate;
       if (field == nullptr || field->numValues == 0 || pred.getHi() < pred.getLo()) return {0, CountHow::METADATA};
-      if (field->columnBounds) {
-        if (!pred.intersects(field->columnBounds->min, field->columnBounds->max)) return {0, CountHow::METADATA};
-        if (pred.covers(field->columnBounds->min, field->columnBounds->max)) {
+      if (const auto* bounds = field->scalarBounds()) {
+        if (!pred.intersects(bounds->min, bounds->max)) return {0, CountHow::METADATA};
+        if (pred.covers(bounds->min, bounds->max)) {
           return countBound(segment, domain, field->docsWithField, CountHow::METADATA);
         }
       }
       return countBound(segment, domain, field->docsWithField);
     }
 
-    Query::Scorer* createScorer(MemPool& targetPool, luxir::IndexReader::Segment& segment) override {
+    Query::Scorer* createScorerImpl(MemPool& targetPool, luxir::IndexReader::Segment& segment) override {
       auto* supplier = scorerSupplier(targetPool, segment);
       if (supplier == nullptr) return nullptr;
       Query::Demand demand = Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max());
@@ -1766,6 +1846,536 @@ public:
 
   ColumnRangeQuery::Weight* createWeight(Context& context, int32_t flags, float multiplier = 1.0f) override {
     return context.pool.make<ColumnRangeQuery::Weight>(context, *this, flags, multiplier);
+  }
+};
+
+// Sortable int64 key of a column value: raw longs (ints, longs, dates, ordinals), or float/double
+// bits mapped so that signed comparison follows Float.compare / Double.compare.
+static inline int64_t sortKey(int32_t kind, int64_t v) {
+  if (kind == LXL_SORT_FLOAT_BITS) {
+    int32_t bits = (int32_t)v;
+    return (int64_t)(bits ^ ((bits >> 31) & 0x7fffffff));
+  }
+  if (kind == LXL_SORT_DOUBLE_BITS) return v ^ ((v >> 63) & 0x7fffffffffffffffLL);
+  return v;
+}
+
+static inline int64_t rawFromSortableNeg(int32_t kind, int64_t s) {
+  assert(s < 0);
+  if (kind == LXL_SORT_FLOAT_BITS) return (int64_t)(int32_t)((int32_t)s ^ 0x7fffffff);
+  return s ^ 0x7fffffffffffffffLL;
+}
+
+static inline int64_t negInfSortable(int32_t kind) {
+  if (kind == LXL_SORT_FLOAT_BITS) return (int64_t)(int32_t)0x807fffffU;
+  return (int64_t)0x800fffffffffffffULL;
+}
+
+static inline int64_t negZeroRaw(int32_t kind) {
+  if (kind == LXL_SORT_FLOAT_BITS) return (int64_t)std::numeric_limits<int32_t>::min();
+  return std::numeric_limits<int64_t>::min();
+}
+
+// Float/double range over a doc-values column (node 11) + optional points index.
+// Points always store Lucene sortable bits (+ pointsOffset); multi-valued columns also store
+// sortable bits, while single-valued columns store raw Float.floatToIntBits / Double.doubleToLongBits.
+// Whenever the matching column values form one contiguous raw int64 interval (multi-valued, same-sign,
+// unbounded below [* TO hi], or single-sign segment), delegates directly to Luxir's full 5-arm
+// NumericPredicateQuery::Weight::Supplier (SPARSE_VERIFY, POINTS, COMPLEMENT, ZONE_MAP, SCAN) with
+// exact points ordinal ranges. For general zero-crossing single-valued ranges (e.g. [-20 TO *]),
+// uses a cost-planned supplier choosing between two-phase sortKey sparse verification and direct or
+// complement PointsMaterialize.
+class SortableColumnRangeQuery final : public luxir::Query {
+public:
+  int32_t slot;
+  int32_t valueKind;  // LXL_SORT_FLOAT_BITS or LXL_SORT_DOUBLE_BITS
+  int64_t lo, hi;  // sortable int/long bounds (inclusive)
+  ColumnTable* table;
+
+  SortableColumnRangeQuery(int32_t slot, int32_t valueKind, int64_t lo, int64_t hi, ColumnTable* table)
+      : Query(QueryKind::TEST), slot(slot), valueKind(valueKind), lo(lo), hi(hi), table(table) {}
+
+  bool recoverableAsPredicate() const noexcept override { return true; }
+
+  bool equalsSameKind(const Query& other) const override {
+    auto* c = dynamic_cast<const SortableColumnRangeQuery*>(&other);
+    return c != nullptr && c->slot == slot && c->valueKind == valueKind && c->lo == lo && c->hi == hi &&
+           c->table == table;
+  }
+
+  uint64_t hashImpl() const override {
+    uint64_t h = Query::hashImpl() * 31 + (uint64_t)(uint32_t)slot;
+    h = h * 31 + (uint64_t)(uint32_t)valueKind;
+    h = h * 31 + (uint64_t)lo;
+    return h * 31 + (uint64_t)hi;
+  }
+
+  FilterKeyScope appendFilterKey(FilterKeyBuilder& out, const FilterKeyContext& ctx) const override {
+    out.appendKind(kind);
+    unused(ctx);
+    return FilterKeyScope::UNCACHEABLE;
+  }
+
+  static std::optional<std::pair<int64_t, int64_t>> singleColumnRange(
+      bool multiValued, int32_t kind, int64_t lo, int64_t hi, int64_t colMin, int64_t colMax) {
+    if (multiValued || lo >= 0) return std::pair<int64_t, int64_t>{lo, hi};
+    if (hi < 0) return std::pair<int64_t, int64_t>{rawFromSortableNeg(kind, hi), rawFromSortableNeg(kind, lo)};
+    // lo < 0 && hi >= 0:
+    // Double.doubleToLongBits / Float.floatToIntBits never writes negative NaNs, so every raw value
+    // < 0 is in [-Inf, -0.0], making [-Inf, hi] one contiguous raw interval [negZeroRaw, hi].
+    if (lo <= negInfSortable(kind)) return std::pair<int64_t, int64_t>{negZeroRaw(kind), hi};
+    if (colMin >= 0) return std::pair<int64_t, int64_t>{0, hi};
+    if (colMax < 0) return std::pair<int64_t, int64_t>{negZeroRaw(kind), rawFromSortableNeg(kind, lo)};
+    return std::nullopt;
+  }
+
+  // Two-phase sparse verifier for single-valued raw IEEE float/double columns crossing zero.
+  class VerifyScorer final : public Query::ConstantScorer {
+    IntColReader::SparseIterator iter;
+    int32_t kind;
+    int64_t lo;
+    uint64_t width;
+    int32_t maxDoc;
+    bool dense;
+    int32_t docid = -1;
+
+    LUXIR_INLINE bool matchesValue(int64_t v) const {
+      int64_t sk = sortKey(kind, v);
+      return (uint64_t)(sk - lo) <= width;
+    }
+
+  public:
+    VerifyScorer(IntColReader& reader, int32_t kind, int64_t lo, int64_t hi, int32_t maxDoc, float constantScore)
+        : Query::ConstantScorer(constantScore),
+          iter(reader),
+          kind(kind),
+          lo(lo),
+          width((uint64_t)hi - (uint64_t)lo),
+          maxDoc(maxDoc),
+          dense(reader.docsReader().allRows()) {}
+
+    [[gnu::cold]] void reset() override {
+      iter.reset();
+      docid = -1;
+    }
+
+    int32_t approximationNext() override {
+      if (dense) return docid = (docid + 1 < maxDoc) ? (docid + 1) : PostingsReader::END;
+      return docid = iter.next();
+    }
+
+    int32_t approximationAdvance(int32_t target) override {
+      if (dense) return docid = (target < maxDoc) ? target : PostingsReader::END;
+      return docid = iter.advance(target);
+    }
+
+    int32_t approximationDocId() override { return docid; }
+
+    bool matches() override {
+      if (docid == PostingsReader::END) return false;
+      int32_t rank = dense ? docid : iter.rank();
+      return matchesValue(iter.values().valueAt(rank));
+    }
+
+    float matchCost() override { return 4.0f; }
+
+    int32_t next() override {
+      if (dense) {
+        auto& values = iter.values();
+        while (++docid < maxDoc) {
+          if (matchesValue(values.valueAt(docid))) return docid;
+        }
+        return docid = PostingsReader::END;
+      }
+      return docid = iter.nextWhere([this](int32_t, int32_t rank) LUXIR_INLINE {
+        return matchesValue(iter.values().valueAt(rank));
+      });
+    }
+
+    int32_t advance(int32_t target) override {
+      assert(docid < target);
+      if (dense) {
+        auto& values = iter.values();
+        for (docid = target; docid < maxDoc; docid++) {
+          if (matchesValue(values.valueAt(docid))) return docid;
+        }
+        return docid = PostingsReader::END;
+      }
+      docid = iter.advance(target);
+      if (docid == PostingsReader::END) return docid;
+      if (matchesValue(iter.values().valueAt(iter.rank()))) return docid;
+      return docid = iter.nextWhere([this](int32_t, int32_t rank) LUXIR_INLINE {
+        return matchesValue(iter.values().valueAt(rank));
+      });
+    }
+
+    int32_t docId() override { return docid; }
+
+    int32_t advanceApproximationWindow(int32_t min, int32_t max) override {
+      if (min >= max) return max;
+      if (docid < min) return approximationAdvance(min);
+      return docid;
+    }
+
+    int32_t advanceWindow(int32_t min, int32_t max) override {
+      if (min >= max) return max;
+      if (docid < min) {
+        if (dense) {
+          docid = min;
+        } else {
+          docid = iter.advance(min);
+        }
+      }
+      if (docid >= max) return docid;
+      if (dense) {
+        auto& values = iter.values();
+        while (docid < max && !matchesValue(values.valueAt(docid))) docid++;
+        return docid >= maxDoc ? (docid = PostingsReader::END) : docid;
+      }
+      if (matchesValue(iter.values().valueAt(iter.rank()))) return docid;
+      return docid = iter.nextWhere([this, max](int32_t doc, int32_t rank) LUXIR_INLINE {
+        return doc >= max || matchesValue(iter.values().valueAt(rank));
+      });
+    }
+
+    void intersectCandidateBits(std::span<uint64_t> words, int32_t min) override {
+      if (dense) {
+        auto& values = iter.values();
+        for (size_t w = 0; w < words.size(); w++) {
+          uint64_t candidates = words[w];
+          while (candidates != 0) {
+            int32_t bit = (int32_t)std::countr_zero(candidates);
+            int32_t doc = min + (int32_t)(w * 64) + bit;
+            if (!matchesValue(values.valueAt(doc))) words[w] &= ~(1ULL << bit);
+            candidates &= candidates - 1;
+          }
+        }
+        return;
+      }
+      int32_t current = docid;
+      for (size_t w = 0; w < words.size(); w++) {
+        uint64_t candidates = words[w];
+        while (candidates != 0) {
+          int32_t bit = (int32_t)std::countr_zero(candidates);
+          int32_t doc = min + (int32_t)(w * 64) + bit;
+          if (current < doc) current = iter.advance(doc);
+          if (current != doc || !matchesValue(iter.values().valueAt(iter.rank()))) words[w] &= ~(1ULL << bit);
+          candidates &= candidates - 1;
+        }
+      }
+      docid = current;
+    }
+  };
+
+  // Cost-planned supplier for general zero-crossing single-valued float/double ranges.
+  class CrossingSupplier final : public Query::ScorerSupplier {
+    IntColReader& reader;
+    int32_t kind;
+    int64_t lo, hi;
+    int32_t maxDoc;
+    float constantScore;
+    PointsReader* points;
+    std::span<const PointsReader::OrdinalRange> pointRanges;
+    uint64_t pointValueCount;
+    int64_t estimatedCost;
+
+    bool shouldComplement() const {
+      return points != nullptr && !reader.multiValued() && pointValueCount > (uint64_t)reader.docsWithField() * 3 / 4;
+    }
+
+    PointsMaterialize::Materialized materialize(MemPool& pool) const {
+      assert(points != nullptr);
+      auto docScratch = pool.make_span<uint32_t>(points->maxPointsPerLeaf());
+      if (shouldComplement()) {
+        auto words = pool.make_span<uint64_t>(FixedBitSet::sizeInWords(maxDoc));
+        std::fill(words.begin(), words.end(), 0);
+        FixedBitSet bits(words.data(), maxDoc);
+        if (reader.docsReader().allRows()) {
+          PointsMaterialize::setRun(bits, 0, maxDoc);
+        } else if (const auto* bitmap = reader.docsReader().bitset()) {
+          int32_t maxWords = (int32_t)FixedBitSet::sizeInWords(maxDoc);
+          for (uint16_t bi = 0; bi < bitmap->nBuckets; bi++) {
+            const auto& desc = bitmap->descriptors[bi];
+            int32_t baseWord = (int32_t)desc.upperBits << 10;
+            if (baseWord >= maxWords) break;
+            int32_t card = (int32_t)desc.size + 1;
+            if (card <= (int32_t)screaming::BitSet::BUCKET_SPARSE_MAX) {
+              int32_t baseDoc = (int32_t)desc.upperBits << screaming::BitSet::BUCKET_BITS;
+              const uint16_t* vals = reinterpret_cast<const uint16_t*>(bitmap->start + desc.offset);
+              for (int32_t j = 0; j < card; j++) {
+                int32_t d = baseDoc + (int32_t)vals[j];
+                if (d < maxDoc) bits.set(d);
+              }
+            } else {
+              int32_t nWords = std::min<int32_t>(1024, maxWords - baseWord);
+              memcpy(bits.words + baseWord, bitmap->start + desc.offset, (size_t)nWords * sizeof(uint64_t));
+            }
+          }
+        }
+        auto clearDoc = [&bits](int32_t d) { bits.clear(d); };
+        auto clearRun = [&bits](int32_t a, int32_t b) { PointsMaterialize::clearRun(bits, a, b); };
+        auto clearWord = [&bits](int32_t w, uint64_t m) { bits.words[w] &= ~m; };
+        uint64_t cursor = 0;
+        for (const auto& r : pointRanges) {
+          points->emitOrdinalRange(cursor, r.begin, docScratch, clearDoc, clearRun, clearWord);
+          cursor = r.end;
+        }
+        points->emitOrdinalRange(cursor, points->pointCount(), docScratch, clearDoc, clearRun, clearWord);
+        return {{}, words.data()};
+      }
+      if (PointsMaterialize::useBitset(pointValueCount, maxDoc)) {
+        auto words = pool.make_span<uint64_t>(FixedBitSet::sizeInWords(maxDoc));
+        std::fill(words.begin(), words.end(), 0);
+        FixedBitSet bits(words.data(), maxDoc);
+        for (const auto& r : pointRanges) {
+          points->emitOrdinalRange(
+              r.begin, r.end, docScratch, [&bits](int32_t d) { bits.set(d); },
+              [&bits](int32_t a, int32_t b) { PointsMaterialize::setRun(bits, a, b); },
+              [&bits](int32_t w, uint64_t m) { bits.words[w] |= m; });
+        }
+        return {{}, words.data()};
+      }
+      auto docs = pool.make_span<int32_t>((size_t)pointValueCount);
+      size_t size = 0;
+      for (const auto& r : pointRanges) {
+        points->emitOrdinalRange(
+            r.begin, r.end, docScratch, [&docs, &size](int32_t d) { docs[size++] = d; },
+            [&docs, &size](int32_t a, int32_t b) {
+              for (int32_t d = a; d < b; d++) docs[size++] = d;
+            },
+            [&docs, &size](int32_t w, uint64_t m) {
+              while (m != 0) {
+                docs[size++] = w * 64 + (int32_t)std::countr_zero(m);
+                m &= m - 1;
+              }
+            });
+      }
+      boost::sort::spreadsort::integer_sort(docs.begin(), docs.begin() + size);
+      return {docs.first(size), nullptr};
+    }
+
+    bool choosePoints(const Query::PlanContext& ctx) const {
+      if (points == nullptr) return false;
+      bool comp = shouldComplement();
+      uint64_t emitted = comp ? (points->pointCount() - pointValueCount) : pointValueCount;
+      double ptsPrice = PointsMaterialize::price(emitted, maxDoc, comp);
+      double cands = ctx.demand.expectedCandidates >= 0 ? ctx.demand.expectedCandidates : (double)ctx.demand.candidates;
+      cands = std::min(cands, (double)reader.docsWithField());
+      double verPrice = PointsMaterialize::verifyPrice(cands, ctx.demand);
+      return ptsPrice < verPrice;
+    }
+
+    Query::ScorerShape shapeFor(bool usePoints) const {
+      bool twoPhase = !usePoints;
+      return {
+          .matchState = points != nullptr ? Query::MatchState::NONEMPTY : Query::MatchState::UNKNOWN,
+          .directKind = Query::DirectScorerKind::OTHER,
+          .reportedTwoPhase = twoPhase ? Query::ReportedTwoPhase::YES : Query::ReportedTwoPhase::NO,
+          .windowFillClause = Query::ClauseShape::DIRECT,
+          .termDisjunctionClause = Query::ClauseShape::NONE,
+          .termConjunctionClause = Query::ClauseShape::NONE,
+          .independentTerm = Query::IndependentTermAccess::UNSUPPORTED,
+          .docsOnly = Query::DocsOnlyAccess::UNSUPPORTED,
+          .directDocSet = Query::DirectDocSetAccess::UNSUPPORTED,
+          .membershipConsumption = twoPhase ? Query::MembershipConsumption::CANDIDATES
+                                            : Query::MembershipConsumption::WINDOWS,
+          .verificationPoints = twoPhase ? std::optional<double>(PointsMaterialize::VERIFY_POINTS) : std::nullopt,
+      };
+    }
+
+    class Plan final : public Query::ScorerPlan {
+      CrossingSupplier& supplier;
+      bool usePoints;
+
+    protected:
+      Query::Scorer* buildScorer(MemPool& targetPool) override {
+        if (usePoints) {
+          return PointsMaterialize::scorerFor(targetPool, supplier.materialize(targetPool), supplier.maxDoc,
+                                              supplier.constantScore);
+        }
+        return targetPool.make<VerifyScorer>(supplier.reader, supplier.kind, supplier.lo, supplier.hi, supplier.maxDoc,
+                                             supplier.constantScore);
+      }
+
+    public:
+      Plan(CrossingSupplier& supplier, const Query::PlanContext& ctx, const Query::ScorerShape& shape, bool usePoints)
+          : Query::ScorerPlan(ctx, shape, supplier.estimatedCost), supplier(supplier), usePoints(usePoints) {}
+    };
+
+  public:
+    CrossingSupplier(IntColReader& reader, int32_t kind, int64_t lo, int64_t hi, int32_t maxDoc, float constantScore,
+                     PointsReader* points, std::span<const PointsReader::OrdinalRange> pointRanges,
+                     uint64_t pointValueCount)
+        : reader(reader),
+          kind(kind),
+          lo(lo),
+          hi(hi),
+          maxDoc(maxDoc),
+          constantScore(constantScore),
+          points(points),
+          pointRanges(pointRanges),
+          pointValueCount(pointValueCount),
+          estimatedCost(points != nullptr ? (int64_t)pointValueCount : (int64_t)reader.docsWithField()) {}
+
+    int64_t cost() override { return estimatedCost; }
+
+    Query::ScorerShape describeScorer(const Query::PlanContext& ctx) const override {
+      return shapeFor(choosePoints(ctx));
+    }
+
+    Query::ScorerPlan* resolve(MemPool& planPool, const Query::PlanContext& ctx) override {
+      bool usePts = choosePoints(ctx);
+      return planPool.make<Plan>(*this, ctx, shapeFor(usePts), usePts);
+    }
+
+    BulkPlan planBulk(BulkUse use, const BulkScorerContext& bulkContext) override {
+      unused(use);
+      if (points == nullptr || bulkContext.requireConstantCount || bulkContext.requireFilterConsumption) {
+        return {BulkAnswer::NO, BulkAnswer::NO, BulkAnswer::NO, BulkAnswer::NO};
+      }
+      return {BulkAnswer::YES, BulkAnswer::YES, BulkAnswer::NO, BulkAnswer::NO};
+    }
+
+    BulkScorer* buildBulk(MemPool& targetPool, const BulkPlan& plan) override {
+      assert(plan.available == BulkAnswer::YES && points != nullptr);
+      unused(plan);
+      return PointsMaterialize::bulkFor(targetPool, materialize(targetPool), maxDoc, constantScore);
+    }
+  };
+
+  class Weight final : public Query::Weight {
+    SortableColumnRangeQuery& query;
+    Context& weightContext;
+    int32_t weightFlags;
+    float weightMultiplier;
+    float constantScore;
+    std::span<int64_t> exactCounts;
+
+  public:
+    Weight(Context& context, SortableColumnRangeQuery& query, int32_t flags, float multiplier)
+        : Query::Weight(context, query, flags),
+          query(query),
+          weightContext(context),
+          weightFlags(flags),
+          weightMultiplier(multiplier),
+          constantScore(constantWhenScored(flags, multiplier)) {
+      traits |= IS_CONSTANT_SCORING;
+      exactCounts = context.pool.make_span<int64_t>(context.topReader.segments().size());
+      std::ranges::fill(exactCounts, -1);
+    }
+
+    Query::ScorerSupplier* scorerSupplierImpl(MemPool& targetPool, luxir::IndexReader::Segment& segment,
+                                              Query::SupplierExecutionMode executionMode) override {
+      unused(executionMode);
+      if (query.lo > query.hi) return nullptr;
+      const ColumnTable::Entry* e = query.table->get(query.slot, segment.ord);
+      if (e == nullptr) return nullptr;
+      auto info = findField(*e->store, e->column);
+      if (!info) return nullptr;
+      auto* reader = targetPool.make<IntColReader>(*e->store, *info);
+      if (reader->numValues() == 0) return nullptr;
+      const auto* bounds = info->scalarBounds();
+      if (bounds == nullptr || bounds->empty()) return nullptr;
+      int64_t colMin = bounds->min, colMax = bounds->max;
+
+      PointsReader* points = e->points;
+      std::span<const PointsReader::OrdinalRange> pointRanges;
+      uint64_t pointValueCount = 0;
+      if (points != nullptr && points->pointCount() == (uint64_t)reader->numValues()) {
+        MemPool scratch;
+        auto residuals = scratch.make_span<uint32_t>(points->maxPointsPerLeaf());
+        auto values = scratch.make_span<int64_t>(points->maxPointsPerLeaf());
+        auto stored = targetPool.make_span<PointsReader::OrdinalRange>(1);
+        PointsReader::ValueRange ptRange{query.lo + e->pointsOffset, query.hi + e->pointsOffset};
+        size_t n = points->ordinalRanges(std::span<const PointsReader::ValueRange>(&ptRange, 1), stored, residuals,
+                                         values);
+        pointRanges = stored.first(n);
+        for (const auto& r : pointRanges) pointValueCount += r.end - r.begin;
+        if (pointValueCount == 0) {
+          exactCounts[(size_t)segment.ord] = 0;
+          return nullptr;
+        }
+      } else {
+        points = nullptr;
+      }
+
+      if (auto single = singleColumnRange(reader->multiValued(), query.valueKind, query.lo, query.hi, colMin, colMax)) {
+        int64_t colLo = single->first, colHi = single->second;
+        if (colMax < colLo || colHi < colMin) {
+          exactCounts[(size_t)segment.ord] = 0;
+          return nullptr;
+        }
+        auto* pred = targetPool.make<NumericPredicateQuery>("\x01lxl-column", colLo, colHi);
+        auto* inner = static_cast<NumericPredicateQuery::Weight*>(
+            pred->createWeight(weightContext, weightFlags, weightMultiplier));
+        bool allMatch = pred->covers(colMin, colMax);
+        std::optional<NumColumnFormat::LeafMeta::RangeSummary> summary;
+        int64_t cost = 0;
+        Query::MatchState matchState = Query::MatchState::UNKNOWN;
+        if (points != nullptr) {
+          uint64_t docCost = pointValueCount;
+          if (reader->multiValued()) docCost = std::min<uint64_t>(docCost, reader->docsWithField());
+          cost = (int64_t)docCost;
+          matchState = Query::MatchState::NONEMPTY;
+        } else {
+          summary = reader->leafMeta().summarizeRange(colLo, colHi);
+          int64_t possible = reader->numValues() - summary->outside;
+          int64_t estimate = summary->insideLower + (possible - summary->insideLower + 1) / 2;
+          cost = std::min<int64_t>(estimate, reader->docsWithField());
+          matchState = possible == 0 ? Query::MatchState::EMPTY
+                       : summary->insideLower > 0 ? Query::MatchState::NONEMPTY
+                                                  : Query::MatchState::UNKNOWN;
+        }
+        exactCounts[(size_t)segment.ord] = allMatch ? reader->docsWithField()
+            : points != nullptr && !reader->multiValued() ? (int64_t)pointValueCount : -1;
+        return targetPool.make<NumericPredicateQuery::Weight::Supplier>(*inner, targetPool, segment, *reader, summary,
+                                                                       cost, matchState, allMatch, points, pointRanges,
+                                                                       pointValueCount, std::nullopt);
+      }
+
+      // Fast Path 2: single-valued zero-crossing float/double range with lo > -Inf and both signs in segment.
+      if (points != nullptr) {
+        exactCounts[(size_t)segment.ord] = (int64_t)pointValueCount;
+      }
+      return targetPool.make<CrossingSupplier>(*reader, query.valueKind, query.lo, query.hi, segment.maxDoc(),
+                                               constantScore, points, pointRanges, pointValueCount);
+    }
+
+    CountShortcut countShortcutImpl(IndexReader::Segment& segment, DocSet* domain) override {
+      if (query.lo > query.hi) return {0, CountHow::METADATA};
+      const ColumnTable::Entry* e = query.table->get(query.slot, segment.ord);
+      if (e == nullptr) return {0, CountHow::METADATA};
+      if (exactCounts[(size_t)segment.ord] >= 0) {
+        return countBound(segment, domain, exactCounts[(size_t)segment.ord], CountHow::METADATA);
+      }
+      const DecodedFieldRecord* field = e->store->fieldInfo(e->column);
+      if (field == nullptr || field->numValues == 0) return {0, CountHow::METADATA};
+      if (e->points != nullptr && !field->endValueRanks() && e->points->pointCount() == (uint64_t)field->numValues) {
+        MemPool scratch;
+        auto residuals = scratch.make_span<uint32_t>(e->points->maxPointsPerLeaf());
+        auto values = scratch.make_span<int64_t>(e->points->maxPointsPerLeaf());
+        PointsReader::OrdinalRange stored[1];
+        PointsReader::ValueRange ptRange{query.lo + e->pointsOffset, query.hi + e->pointsOffset};
+        size_t n = e->points->ordinalRanges(std::span<const PointsReader::ValueRange>(&ptRange, 1), stored, residuals,
+                                            values);
+        int64_t total = 0;
+        for (size_t i = 0; i < n; i++) total += (int64_t)(stored[i].end - stored[i].begin);
+        exactCounts[(size_t)segment.ord] = total;
+        return countBound(segment, domain, total, CountHow::METADATA);
+      }
+      return countBound(segment, domain, field->docsWithField);
+    }
+
+    Query::Scorer* createScorerImpl(MemPool& targetPool, luxir::IndexReader::Segment& segment) override {
+      auto* supplier = scorerSupplier(targetPool, segment);
+      if (supplier == nullptr) return nullptr;
+      Query::Demand demand = Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max());
+      return supplier->resolve(targetPool, supplier->makePlanContext(demand))->build(targetPool);
+    }
+  };
+
+  SortableColumnRangeQuery::Weight* createWeight(Context& context, int32_t flags, float multiplier = 1.0f) override {
+    return context.pool.make<SortableColumnRangeQuery::Weight>(context, *this, flags, multiplier);
   }
 };
 
@@ -1985,6 +2595,18 @@ struct QueryParser {
         if (columns == nullptr) throw std::invalid_argument("lxl: column range without columns");
         if (slot < 0) throw std::invalid_argument("lxl: bad column slot");
         return pool.make<ColumnRangeQuery>(slot, lo, hi, columns);
+      }
+      case 16: {  // float/double range over the caller's per-segment doc-values columns
+        int32_t slot = get<int32_t>();
+        int32_t kind = get<int32_t>();
+        int64_t lo = get<int64_t>();
+        int64_t hi = get<int64_t>();
+        if (columns == nullptr) throw std::invalid_argument("lxl: column range without columns");
+        if (slot < 0) throw std::invalid_argument("lxl: bad column slot");
+        if (kind != LXL_SORT_FLOAT_BITS && kind != LXL_SORT_DOUBLE_BITS) {
+          throw std::invalid_argument("lxl: bad float/double range kind");
+        }
+        return pool.make<SortableColumnRangeQuery>(slot, kind, lo, hi, columns);
       }
       default:
         throw std::invalid_argument("lxl: unknown query node");
@@ -2247,6 +2869,7 @@ int32_t lxl_top_k(lxl_reader* r, const uint8_t* query, int64_t query_len, const 
 // ---- one search over many segments ---------------------------------------------------------
 
 struct lxl_multi {
+  std::shared_ptr<RegionDir> dir;
   std::shared_ptr<IndexReader> index;
 };
 
@@ -2256,14 +2879,32 @@ extern "C" {
 
 lxl_multi* lxl_multi_new(int32_t n, lxl_reader* const* readers) {
   return guardedPtr<lxl_multi>([&] {
-    std::vector<std::shared_ptr<PostingsReader>> prs;
-    std::vector<uint64_t> segIds;
+    // Each reader was written as segment 0. Give the combined view a distinct id per
+    // segment and republish the same bytes under that id so one IndexReader can open them.
+    auto dir = std::make_shared<RegionDir>();
+    std::vector<std::shared_ptr<SegmentCore>> cores;
+    cores.reserve((size_t)n);
+    auto from = Postings::getIndexFileNamePrefix(SEG_ID, CREATOR_EPOCH);
     for (int32_t i = 0; i < n; i++) {
-      prs.push_back(readers[i]->postings);
-      segIds.push_back((uint64_t)i);
+      if (readers[i] == nullptr || !readers[i]->core) continue;
+      auto to = Postings::getIndexFileNamePrefix((uint64_t)cores.size(), CREATOR_EPOCH);
+      std::vector<Directory::FileInfo> infos;
+      readers[i]->dir.listFiles(infos);
+      for (const auto& info : infos) {
+        if (!info.name.starts_with(from)) continue;
+        auto file = readers[i]->dir.openFile(info.name, {});
+        if (!file) continue;
+        auto hold = file->acquire({0, file->size()});
+        auto body = hold.bytes();
+        dir->add(to + info.name.substr(from.size()), body.data(), body.size());
+      }
+      auto renamed = SegmentCore::create(*dir, (uint64_t)cores.size(), CREATOR_EPOCH);
+      if (!renamed) throw std::runtime_error("lxl: segment files missing");
+      cores.push_back(std::move(renamed));
     }
     auto m = std::make_unique<lxl_multi>();
-    m->index = openIndex(prs, segIds);
+    m->dir = dir;
+    m->index = openIndex(*dir, cores);
     return m.release();
   });
 }
@@ -2273,6 +2914,36 @@ void lxl_multi_free(lxl_multi* m) { delete m; }
 }  // extern "C"
 
 namespace {
+
+// True when every matching document receives the exact same score (e.g. a TermQuery on a
+// DOCS-only, norm-free keyword field, or a conjunction/wrapper over uniform-scoring clauses).
+// Allows lxl_multi_top_k Pass 2 to take only the first k matches in (segment, doc) order.
+bool isUniformScoring(const Query* q, Query::Context& ctx) {
+  if (q == nullptr) return true;
+  switch (q->getKind()) {
+    case QueryKind::ALL:
+    case QueryKind::NONE:
+    case QueryKind::CONSTANT_SCORE:
+    case QueryKind::NUMERIC_PREDICATE:
+    case QueryKind::TEST:  // BitsetQuery, ColumnRangeQuery, SortableColumnRangeQuery
+      return true;
+    case QueryKind::BOOST:
+      return isUniformScoring(static_cast<const BoostQuery*>(q)->getChild(), ctx);
+    case QueryKind::TERM: {
+      auto* tq = static_cast<const TermQuery*>(q);
+      auto* cfi = ctx.getCachedFieldInfo(tq->getField());
+      if (cfi == nullptr) return true;
+      for (size_t i = 0; i < cfi->segInfos.size(); i++) {
+        if (const auto* info = cfi->segInfos.at(i)) {
+          if (FieldType::hasFreqs(info->flags) || info->norms() != nullptr) return false;
+        }
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
 
 // The per-call state of a search over a lxl_multi's segments: the bitsets and doc-values columns
 // the query's slot and column-range clauses refer to, the prepared query, and each segment's live
@@ -2353,6 +3024,48 @@ int32_t lxl_multi_top_k(lxl_multi* m, const uint8_t* query, int64_t query_len,
     size_t startSeg = 0;
     int32_t startDoc = 0;
     if (match_bits != nullptr || listing) count_limit = -1;
+
+    // Exact-count PhraseQuery: Pass 1 must verify positions for every candidate anyway, so
+    // scoring the verified matches in one unpruned pass avoids decoding positions twice.
+    if (count_limit < 0 && k > 0 && match_bits == nullptr && !listing && !resuming
+        && prepared.query->getKind() == QueryKind::PHRASE) {
+      auto* w = prepared.weight(Query::NEED_SCORES);
+      TopDocsCollector collector(k);
+      for (size_t i = 0; i < n; i++) {
+        if (live[i] != nullptr && num_live[i] == 0) continue;
+        Segment& seg = segments[i];
+        auto* supplier = w->scorerSupplier(prepared.pool, seg);
+        if (supplier == nullptr) continue;
+        DocSet* filter = filterOf(i);
+        BulkScorer* bulk = bulkFor(prepared.pool, *supplier, Query::ExecutionUse::SCORED_WINDOWS);
+        if (bulk != nullptr) {
+          collectTopKWindowed((int32_t)i, bulk, filter, collector, nullptr, seg.maxDoc(), false);
+        } else if (auto* s = pullScorer(prepared.pool, *supplier)) {
+          collectTopK((int32_t)i, s, filter, nullptr, collector, false, nullptr);
+        }
+      }
+      int32_t got = 0;
+      for (auto& sd : collector.sort()) {
+        segs[got] = sd.doc.segment();
+        docs[got] = sd.doc.docId();
+        scores[got] = sd.score;
+        got++;
+      }
+      *total_hits = collector.totalHits();
+      *count_exact = 1;
+      return got;
+    }
+
+    Query::Weight* scoredWeight = nullptr;
+    bool uniformConst = false;
+    if (k > 0 && count_limit != 0 && match_bits == nullptr && !listing && !resuming) {
+      scoredWeight = prepared.weight(Query::NEED_SCORES | Query::ALLOW_PRUNING);
+      uniformConst = scoredWeight->isConstantScoring() || isUniformScoring(prepared.query, *prepared.ctx);
+    }
+    std::vector<int64_t> segCounts(n, -1);
+    int32_t captured = 0;
+    bool missedCapture = false;
+
     if (count_limit != 0) {
       count = 0;
       auto* w = prepared.weight(0);
@@ -2372,13 +3085,20 @@ int32_t lxl_multi_top_k(lxl_multi* m, const uint8_t* query, int64_t query_len,
           exact = false;
           break;
         }
-        if (live[i] != nullptr && num_live[i] == 0) continue;
+        if (live[i] != nullptr && num_live[i] == 0) {
+          segCounts[i] = 0;
+          continue;
+        }
         Segment& seg = segments[i];
         auto* supplier = w->scorerSupplier(prepared.pool, seg);
-        if (supplier == nullptr) continue;
+        if (supplier == nullptr) {
+          segCounts[i] = 0;
+          continue;
+        }
         uint64_t* bits = match_bits != nullptr ? match_bits[i] : nullptr;
         DocSet* filter = filterOf(i);
         bool collect = bits != nullptr || listing;
+        int64_t segStartCount = count;
         auto add = [&](int32_t d) {
           if (bits != nullptr) bits[d >> 6] |= 1ULL << (d & 63);
           if (listing) {
@@ -2396,21 +3116,47 @@ int32_t lxl_multi_top_k(lxl_multi* m, const uint8_t* query, int64_t query_len,
         if (!collect && filter == nullptr) {
           int64_t constant = constantCountOf(*w, seg, prepared.pool);
           if (constant >= 0) {
+            segCounts[i] = constant;
             count += constant;
+            if (uniformConst && constant > 0 && captured < k) missedCapture = true;
             continue;
           }
         }
         BulkScorer* bulk = bulkFor(prepared.pool, *supplier, use);
         if (bulk != nullptr && !collect) {
-          if (count_limit < 0) {
-            count += countMatchesWindowed(bulk, filter, nullptr, seg.maxDoc());
-          } else {
-            int32_t cursor = 0;
-            while (cursor != PostingsReader::END && cursor < seg.maxDoc()) {
-              int32_t next = bulk->countNextWindow(count, nullptr, filter, cursor, seg.maxDoc());
-              if (count >= count_limit || next == PostingsReader::END) break;
+          int32_t cursor = 0;
+          if (uniformConst && !missedCapture && captured < k && bulk->supportsMatchWindows()) {
+            while (cursor != PostingsReader::END && cursor < seg.maxDoc() && captured < k) {
+              ScoreWindow window;
+              int32_t next = bulk->matchNextWindow(window, filter, cursor, seg.maxDoc());
+              for (int32_t j = 0; j < window.size && captured < k; j++) {
+                segs[captured] = (int32_t)i;
+                docs[captured] = window.docs[(size_t)j];
+                captured++;
+              }
+              count += window.size;
+              if (next == PostingsReader::END || (count_limit > 0 && count >= count_limit)) {
+                cursor = PostingsReader::END;
+                break;
+              }
               cursor = next;
             }
+          }
+          if (cursor != PostingsReader::END && cursor < seg.maxDoc()
+              && (count_limit < 0 || count < count_limit)) {
+            if (count_limit < 0 && cursor == 0) {
+              count += countMatchesWindowed(bulk, filter, nullptr, seg.maxDoc());
+            } else {
+              while (cursor != PostingsReader::END && cursor < seg.maxDoc()) {
+                int32_t next = bulk->countNextWindow(count, nullptr, filter, cursor, seg.maxDoc());
+                if ((count_limit > 0 && count >= count_limit) || next == PostingsReader::END) break;
+                cursor = next;
+              }
+            }
+          }
+          segCounts[i] = count - segStartCount;
+          if (uniformConst && segCounts[i] > 0 && captured < k && !bulk->supportsMatchWindows()) {
+            missedCapture = true;
           }
         } else if (bulk != nullptr) {
           int32_t cursor = i == startSeg ? startDoc : 0;
@@ -2422,13 +3168,22 @@ int32_t lxl_multi_top_k(lxl_multi* m, const uint8_t* query, int64_t query_len,
             if (overflow || next == PostingsReader::END) break;
             cursor = next;
           }
+          segCounts[i] = count - segStartCount;
         } else if (auto* s = pullScorer(prepared.pool, *supplier)) {
           int32_t first = i == startSeg && startDoc > 0 ? s->advance(startDoc) : s->next();
           for (int32_t d = first; d != PostingsReader::END; d = s->next()) {
             if (filter != nullptr && !filter->get(d)) continue;
             if (collect) add(d);
+            if (uniformConst && !missedCapture && captured < k) {
+              segs[captured] = (int32_t)i;
+              docs[captured] = d;
+              captured++;
+            }
             if (overflow || ++count == count_limit) break;
           }
+          segCounts[i] = count - segStartCount;
+        } else {
+          segCounts[i] = 0;
         }
         if (overflow) return LXL_MATCHES_OVERFLOW;  // the caller resumes with bits
       }
@@ -2437,24 +3192,46 @@ int32_t lxl_multi_top_k(lxl_multi* m, const uint8_t* query, int64_t query_len,
     int32_t got = 0;
     int64_t ranked = 0;
     bool rankedFromBits = false;
-    if (k > 0 && count > 0 && (match_bits != nullptr || listing)) {
+    if (uniformConst && !missedCapture && count > 0 && captured == std::min<int64_t>(k, count)) {
+      float score = 0;
+      if (auto c = scoredWeight->constantContribution(); c.has_value()) {
+        score = *c;
+      } else {
+        Segment& seg = segments[(size_t)segs[0]];
+        auto* supplier = scoredWeight->scorerSupplier(prepared.pool, seg);
+        auto* s = supplier == nullptr ? nullptr
+            : supplier->resolve(prepared.pool, supplier->makePlanContext(Query::Demand::fromLeadCost(1)))
+                  ->build(prepared.pool);
+        if (s == nullptr || s->advance(docs[0]) != docs[0]) throw std::logic_error("lxl: counted match not found");
+        score = s->score();
+      }
+      for (int32_t j = 0; j < captured; j++) scores[j] = score;
+      got = captured;
+      rankedFromBits = true;
+    }
+    if (!rankedFromBits && k > 0 && count > 0 && (match_bits != nullptr || listing)) {
       // A constant-score query's top k are its first k matches by (segment, doc), the order
       // TopDocsCollector breaks score ties in: read them from the counting pass's bits instead
       // of running the query again. One scorer, planned for a single doc, supplies the score.
-      auto* w = prepared.weight(Query::NEED_SCORES | Query::ALLOW_PRUNING);
-      if (w->isConstantScoring()) {
+      auto* w = scoredWeight != nullptr ? scoredWeight : prepared.weight(Query::NEED_SCORES | Query::ALLOW_PRUNING);
+      if (w->isConstantScoring() || isUniformScoring(prepared.query, *prepared.ctx)) {
         float score = 0;
         bool scored = false;
         auto take = [&](size_t i, int32_t d) {
           if (!scored) {
-            Segment& seg = segments[i];
-            auto* supplier = w->scorerSupplier(prepared.pool, seg);
-            auto* s = supplier == nullptr ? nullptr
-                : supplier->resolve(prepared.pool, supplier->makePlanContext(Query::Demand::fromLeadCost(1)))
-                      ->build(prepared.pool);
-            if (s == nullptr || s->advance(d) != d) throw std::logic_error("lxl: counted match not found");
-            score = s->score();
-            scored = true;
+            if (auto c = w->constantContribution(); c.has_value()) {
+              score = *c;
+              scored = true;
+            } else {
+              Segment& seg = segments[i];
+              auto* supplier = w->scorerSupplier(prepared.pool, seg);
+              auto* s = supplier == nullptr ? nullptr
+                  : supplier->resolve(prepared.pool, supplier->makePlanContext(Query::Demand::fromLeadCost(1)))
+                        ->build(prepared.pool);
+              if (s == nullptr || s->advance(d) != d) throw std::logic_error("lxl: counted match not found");
+              score = s->score();
+              scored = true;
+            }
           }
           segs[got] = (int32_t)i;
           docs[got] = d;
@@ -2480,28 +3257,49 @@ int32_t lxl_multi_top_k(lxl_multi* m, const uint8_t* query, int64_t query_len,
       }
     }
     if (!rankedFromBits && k > 0 && count != 0) {
-      auto* w = prepared.weight(Query::NEED_SCORES | Query::ALLOW_PRUNING);
-      TopDocsCollector collector(k);
-      MaxScoreAccumulator accumulator;
-      for (size_t i = 0; i < n; i++) {
-        if (live[i] != nullptr && num_live[i] == 0) continue;
-        Segment& seg = segments[i];
-        auto* supplier = w->scorerSupplier(prepared.pool, seg);
-        if (supplier == nullptr) continue;
-        DocSet* filter = filterOf(i);
-        BulkScorer* bulk = bulkFor(prepared.pool, *supplier, Query::ExecutionUse::SCORED_WINDOWS);
-        if (bulk != nullptr) {
-          collectTopKWindowed((int32_t)i, bulk, filter, collector, &accumulator, seg.maxDoc(), true);
-        } else if (auto* s = pullScorer(prepared.pool, *supplier)) {
-          collectTopK((int32_t)i, s, filter, nullptr, collector, true, &accumulator);
+      auto* w = scoredWeight != nullptr ? scoredWeight : prepared.weight(Query::NEED_SCORES | Query::ALLOW_PRUNING);
+      if (count > 0 && (w->isConstantScoring() || isUniformScoring(prepared.query, *prepared.ctx))) {
+        // Every match scores identically; top k are the first k matches in (segment, doc) order.
+        for (size_t i = 0; i < n && got < k; i++) {
+          if (segCounts[i] == 0) continue;
+          if (live[i] != nullptr && num_live[i] == 0) continue;
+          Segment& seg = segments[i];
+          auto* supplier = w->scorerSupplier(prepared.pool, seg);
+          if (supplier == nullptr) continue;
+          DocSet* filter = filterOf(i);
+          auto* s = pullScorer(prepared.pool, *supplier);
+          if (s == nullptr) continue;
+          for (int32_t d = s->next(); d != PostingsReader::END && got < k; d = s->next()) {
+            if (filter != nullptr && !filter->get(d)) continue;
+            segs[got] = (int32_t)i;
+            docs[got] = d;
+            scores[got] = s->score();
+            got++;
+          }
         }
-      }
-      ranked = collector.totalHits();
-      for (auto& sd : collector.sort()) {
-        segs[got] = sd.doc.segment();
-        docs[got] = sd.doc.docId();
-        scores[got] = sd.score;
-        got++;
+      } else {
+        TopDocsCollector collector(k);
+        MaxScoreAccumulator accumulator;
+        for (size_t i = 0; i < n; i++) {
+          if (live[i] != nullptr && num_live[i] == 0) continue;
+          Segment& seg = segments[i];
+          auto* supplier = w->scorerSupplier(prepared.pool, seg);
+          if (supplier == nullptr) continue;
+          DocSet* filter = filterOf(i);
+          BulkScorer* bulk = bulkFor(prepared.pool, *supplier, Query::ExecutionUse::SCORED_WINDOWS);
+          if (bulk != nullptr) {
+            collectTopKWindowed((int32_t)i, bulk, filter, collector, &accumulator, seg.maxDoc(), true);
+          } else if (auto* s = pullScorer(prepared.pool, *supplier)) {
+            collectTopK((int32_t)i, s, filter, nullptr, collector, true, &accumulator);
+          }
+        }
+        ranked = collector.totalHits();
+        for (auto& sd : collector.sort()) {
+          segs[got] = sd.doc.segment();
+          docs[got] = sd.doc.docId();
+          scores[got] = sd.score;
+          got++;
+        }
       }
     }
     if (count >= 0 && count_limit > 0 && count >= count_limit) exact = false;
@@ -2600,7 +3398,7 @@ int32_t lxl_writer_merge_field(lxl_writer* w, const char* name, int32_t name_len
     std::string_view field(name, (size_t)name_len);
     struct Source {
       MemPool pool;
-      SegFieldInfo info;
+      const DecodedFieldRecord* info = nullptr;
       std::unique_ptr<TermsEnum> te;
       const int32_t* map = nullptr;
       bool live = false;
@@ -2614,23 +3412,24 @@ int32_t lxl_writer_merge_field(lxl_writer* w, const char* name, int32_t name_len
         continue;
       }
       if (auto found = findField(*sources[i]->postings, field)) {
-        s->info = *found;
-        s->te = std::make_unique<TermsEnum>(s->pool, *sources[i]->postings, s->info);
+        s->info = found;
+        s->te = std::make_unique<TermsEnum>(s->pool, *sources[i]->postings, *s->info);
       }
       src.push_back(std::move(s));
     }
 
     bool docsOnly = false;  // a native string field: docs-only postings, no norms
     for (auto& s : src) {
-      if (s->te && !FieldType::hasPositions(s->info.flags)) docsOnly = true;
+      if (s->te && !FieldType::hasPositions(s->info->flags)) docsOnly = true;
     }
     if (docsOnly) {
-      auto& fi = w->pw->addField(field);
-      fi.type = FieldType::STRING;
-      fi.flags = FieldType::INDEX_DOCS;
-      std::vector<uint64_t> withPostings((size_t)(w->pw->getMaxDoc() + 63) / 64);
+      auto& fi = w->pw->addField(SpaceOrdinal::ROOT, field);
+      fi.header.type = FieldType::STRING;
+      fi.header.flags = FieldType::INDEX_DOCS;
+      int32_t maxDoc = w->pw->getMaxDoc(SpaceOrdinal::ROOT);
+      std::vector<uint64_t> withPostings((size_t)(maxDoc + 63) / 64);
       TextWriter tw(*w->pw);
-      tw.startField(&fi);
+      tw.startField(SpaceOrdinal::ROOT, fi);
       for (auto& s : src) s->live = s->te && s->te->nextTerm();
       std::string term;
       std::array<char, PackedTerm::MAX_BYTES> buf;
@@ -2670,18 +3469,27 @@ int32_t lxl_writer_merge_field(lxl_writer* w, const char* name, int32_t name_len
         }
         if (started) tw.endTerm(*started);
       }
-      tw.endField();
-      int64_t docCount = 0;
-      for (uint64_t word : withPostings) docCount += std::popcount(word);
-      return (int32_t)docCount;
+      auto terms = tw.endField();
+      int32_t docCount = 0;
+      for (uint64_t word : withPostings) docCount += (int32_t)std::popcount(word);
+      if (docCount > 0) {
+        fi.setPostings(std::move(terms));
+        auto& pool = MemPool::threadLocal();
+        fi.setPresence(PresenceWriter::write(pool, *w->pw, SpaceOrdinal::ROOT, docCount, [&](auto&& accept) {
+          for (int32_t d = 0; d < maxDoc; d++) {
+            if (withPostings[(size_t)d >> 6] & (1ULL << (d & 63))) accept(d);
+          }
+        }));
+      }
+      return docCount;
     }
 
     // merged norms, in merged doc order
     std::vector<int32_t> normDocs;
     std::vector<uint8_t> normValues;
     for (int32_t i = 0; i < n; i++) {
-      if (!src[i]->te || src[i]->info.normsFormat == SegFieldInfo::NORMS_NONE) continue;
-      NormsReader norms(*sources[i]->postings, src[i]->info);
+      if (!src[i]->te || src[i]->info->norms() == nullptr) continue;
+      NormsReader norms(*sources[i]->postings, *src[i]->info);
       NormsReader::Iterator it(norms);
       for (int32_t d = it.next(); d != NormsReader::ENDDOC; d = it.next()) {
         int32_t nd = src[i]->map[d];
@@ -2692,21 +3500,21 @@ int32_t lxl_writer_merge_field(lxl_writer* w, const char* name, int32_t name_len
       }
     }
 
-    auto& fi = w->pw->addField(schemaName(field));  // as native flush names it
-    fi.type = FieldType::TEXT;
-    fi.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+    auto& fi = w->pw->addField(SpaceOrdinal::ROOT, schemaName(field));  // as native flush names it
+    fi.header.type = FieldType::TEXT;
+    fi.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
     w->fi = &fi;
     prepareNorms(*w, normDocs.data(), normValues.data(), (int32_t)normDocs.size());
     int64_t docCount = 0;  // docs with postings (norms may also cover docs with no tokens)
     {
       TextWriter tw(*w->pw);
-      tw.startField(&fi);
+      tw.startField(SpaceOrdinal::ROOT, fi);
       tw.setNorms(w->prepared.textView());
       // k-way merge of the sources' term dictionaries (unsigned byte order)
       for (auto& s : src) s->live = s->te && s->te->nextTerm();
       std::string term;
       std::array<char, PackedTerm::MAX_BYTES> buf;
-      std::vector<uint64_t> withPostings((size_t)(w->pw->getMaxDoc() + 63) / 64);
+      std::vector<uint64_t> withPostings((size_t)(w->pw->getMaxDoc(SpaceOrdinal::ROOT) + 63) / 64);
       for (;;) {
         int32_t lowest = -1;
         for (int32_t i = 0; i < n; i++) {
@@ -2762,10 +3570,14 @@ int32_t lxl_writer_merge_field(lxl_writer* w, const char* name, int32_t name_len
         }
         if (started) tw.endTerm(packTerm(buf, term));
       }
-      tw.endField();
+      auto terms = tw.endField();
       for (uint64_t word : withPostings) docCount += std::popcount(word);
+      if (w->prepared.presence.docsWithField > 0) {
+        fi.setPostings(std::move(terms));
+        fi.setPresence(w->prepared.presence);
+        if (auto norms = writeNorms(*w)) fi.setNorms(*norms);
+      }
     }
-    writeNorms(*w);
     w->fi = nullptr;
     return (int32_t)docCount;
   });
@@ -2796,50 +3608,43 @@ namespace {
 void writeNumeric(lxl_writer* w, std::string_view name, int32_t num_docs, const int32_t* docs,
                   const int32_t* counts, const int64_t* values) {
   if (num_docs <= 0) return;
-  auto& fi = w->pw->addField(name);
-  fi.type = FieldType::INT;
-  fi.flags = 0;
-  int32_t maxDoc = w->pw->getMaxDoc();
+  bool multi = counts != nullptr;
+  auto& fi = w->pw->addField(SpaceOrdinal::ROOT, name);
+  fi.header.type = FieldType::INT;
+  fi.header.flags = multi ? FieldType::MULTI_VALUED : 0;
+  int32_t maxDoc = w->pw->getMaxDoc(SpaceOrdinal::ROOT);
   auto out = w->pw->getOutputStream();
-  {
-    IntColWriter col(*out);
-    int64_t nv = 0;
-    if (counts == nullptr) {
-      for (int32_t i = 0; i < num_docs; i++) col.addInt64(values[i]);
-    } else {
-      for (int32_t i = 0; i < num_docs; i++) {
-        if (counts[i] <= 0) throw std::invalid_argument("lxl: a doc without values");
-        for (int32_t k = 0; k < counts[i]; k++) col.addInt64(values[nv++]);
-      }
+  IntColWriter col(*out, IntColWriter::writesValueSketch(fi.header.type, multi));
+  int64_t nv = 0;
+  if (!multi) {
+    for (int32_t i = 0; i < num_docs; i++) col.addInt64(values[i]);
+    nv = num_docs;
+  } else {
+    for (int32_t i = 0; i < num_docs; i++) {
+      if (counts[i] <= 0) throw std::invalid_argument("lxl: a doc without values");
+      for (int32_t k = 0; k < counts[i]; k++) col.addInt64(values[nv++]);
     }
-    col.finish(fi);
   }
-  {
-    auto& pool = MemPool::threadLocal();
+  auto written = col.finish(*w->pw, std::move(out));
+  if (!written.bounds.empty()) fi.setBounds(written.bounds);
+  for (int32_t i = 0; i < num_docs; i++) {
+    if (docs[i] < 0 || docs[i] >= maxDoc || (i > 0 && docs[i] <= docs[i - 1])) {
+      throw std::invalid_argument("lxl: numeric docs must ascend within the segment");
+    }
+  }
+  auto& pool = MemPool::threadLocal();
+  auto presence = PresenceWriter::write(pool, *w->pw, SpaceOrdinal::ROOT, num_docs,
+      [&](auto&& accept) { for (int32_t i = 0; i < num_docs; i++) accept(docs[i]); });
+  field_parts::Slice endRanks;
+  if (multi) {
     auto guard = pool.rewindScopeGuard();
-    DocsWithValWriter dw(pool, *w->pw, fi);
-    if (num_docs >= maxDoc) {
-      dw.finishDense(num_docs);
-    } else {
-      for (int32_t i = 0; i < num_docs; i++) {
-        if (docs[i] < 0 || docs[i] >= maxDoc || (i > 0 && docs[i] <= docs[i - 1])) {
-          throw std::invalid_argument("lxl: numeric docs must ascend within the segment");
-        }
-        dw.startDoc(docs[i]);
-      }
-      dw.finish();
-    }
-  }
-  if (counts != nullptr) {
-    // value-rank end per doc, after the values in the same stream (so never at offset 0,
-    // which readers take to mean single-valued)
-    MonoWriter ends(MemPool::threadLocal(), *out);
+    auto endsOut = w->pw->getOutputStream();
+    MonoWriter ends(pool, *endsOut);
     int64_t end = 0;
     for (int32_t i = 0; i < num_docs; i++) ends.addInt64(end += counts[i]);
-    ends.finish();
-    fi.monoLoc = ends.blockLoc;
-    fi.monoMetaOff = ends.metaOff;
+    endRanks = ends.finish(*w->pw, std::move(endsOut));
   }
+  fi.setColumn(WrittenColumn{written.column, written.numValues, presence, endRanks, {}, {}});
 }
 
 struct PointRec {
@@ -2850,36 +3655,113 @@ struct PointRec {
 void writePoints(lxl_writer* w, std::string_view name, std::vector<PointRec>& pts) {
   if (pts.empty()) return;
   sortPointsByValueDocid(std::span<PointRec>(pts));
-  auto& fi = w->pw->addField(name);
-  fi.type = FieldType::INT;
-  fi.flags = 0;
+  int32_t maxDoc = w->pw->getMaxDoc(SpaceOrdinal::ROOT);
+  std::vector<std::pair<int32_t, int64_t>> byDoc;
+  byDoc.reserve(pts.size());
+  for (const auto& p : pts) {
+    if (p.docid < 0 || p.docid >= maxDoc) throw std::invalid_argument("lxl: point doc outside the segment");
+    byDoc.push_back({p.docid, p.value});
+  }
+  std::stable_sort(byDoc.begin(), byDoc.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  bool multi = false;
+  int32_t docsWithField = 0;
+  int32_t prev = -1;
+  int32_t run = 0;
+  for (const auto& [doc, value] : byDoc) {
+    unused(value);
+    if (doc != prev) {
+      docsWithField++;
+      prev = doc;
+      run = 1;
+    } else if (++run > 1) {
+      multi = true;
+    }
+  }
+  auto& fi = w->pw->addField(SpaceOrdinal::ROOT, name);
+  fi.header.type = FieldType::INT;
+  fi.header.flags = FieldType::INDEX_RANGE | (multi ? FieldType::MULTI_VALUED : 0);
   auto out = w->pw->getOutputStream();
-  PointsWriter pw(*out, PointsWriter::Options{});
-  for (const auto& p : pts) pw.addPoint(p.value, p.docid);
-  auto data = pw.finish();
-  fi.pointsLoc = data.pointsLoc;
-  fi.pointsMetaOff = data.pointsMetaOff;
+  IntColWriter col(*out, IntColWriter::writesValueSketch(fi.header.type, multi));
+  for (const auto& [doc, value] : byDoc) {
+    unused(doc);
+    col.addInt64(value);
+  }
+  auto written = col.finish(*w->pw, std::move(out));
+  if (!written.bounds.empty()) fi.setBounds(written.bounds);
+  auto pointsOut = w->pw->getOutputStream();
+  PointsWriter points(*pointsOut, PointsWriter::Options{});
+  for (const auto& p : pts) points.addPoint(p.value, p.docid);
+  fi.setPoints(points.finish(*w->pw, std::move(pointsOut)));
+  auto& pool = MemPool::threadLocal();
+  auto presence = PresenceWriter::write(pool, *w->pw, SpaceOrdinal::ROOT, docsWithField, [&](auto&& accept) {
+    int32_t last = -1;
+    for (const auto& [doc, value] : byDoc) {
+      unused(value);
+      if (doc != last) {
+        accept(doc);
+        last = doc;
+      }
+    }
+  });
+  field_parts::Slice endRanks;
+  if (multi) {
+    auto guard = pool.rewindScopeGuard();
+    auto endsOut = w->pw->getOutputStream();
+    MonoWriter ends(pool, *endsOut);
+    int64_t end = 0;
+    int32_t last = -1;
+    int32_t count = 0;
+    auto flush = [&] {
+      if (count) ends.addInt64(end);
+    };
+    for (const auto& [doc, value] : byDoc) {
+      unused(value);
+      if (doc != last) {
+        flush();
+        last = doc;
+        count = 0;
+      }
+      count++;
+      end++;
+    }
+    flush();
+    endRanks = ends.finish(*w->pw, std::move(endsOut));
+  }
+  fi.setColumn(WrittenColumn{written.column, written.numValues, presence, endRanks, {}, {}});
 }
 
 // A dictionary: entries are bytes [offsets[i] - offsets[0], offsets[i+1] - offsets[0]).
+// Stored as a string column so the catalog can carry the byte payload and its end offsets.
 void writeDict(lxl_writer* w, std::string_view name, int64_t n, const char* bytes, const int64_t* offsets) {
   if (n <= 0) return;
-  auto& fi = w->pw->addField(name);
-  fi.type = FieldType::BIN;
-  fi.flags = 0;
-  auto out = w->pw->getOutputStream();
-  fi.columnLoc = seg_location(out->streamNumber, out->size());
-  fi.columnMetaOff = offsets[n] - offsets[0];
-  fi.numValues = n;
-  out->write(bytes + offsets[0], (size_t)(offsets[n] - offsets[0]));
-  MonoWriter ends(MemPool::threadLocal(), *out);
+  int32_t maxDoc = w->pw->getMaxDoc(SpaceOrdinal::ROOT);
+  if (maxDoc <= 0) throw std::invalid_argument("lxl: dictionary written before any documents");
+  auto& fi = w->pw->addField(SpaceOrdinal::ROOT, name);
+  fi.header.type = FieldType::STRING;
+  fi.header.flags = n == 1 ? 0 : FieldType::MULTI_VALUED;
+  auto valuesOut = w->pw->getOutputStream();
+  valuesOut->write(bytes + offsets[0], (size_t)(offsets[n] - offsets[0]));
+  auto values = w->pw->finishStream(std::move(valuesOut));
+  auto& pool = MemPool::threadLocal();
+  auto guard = pool.rewindScopeGuard();
+  auto endsOut = w->pw->getOutputStream();
+  MonoWriter ends(pool, *endsOut);
   for (int64_t i = 1; i <= n; i++) {
     if (offsets[i] < offsets[i - 1]) throw std::invalid_argument("lxl: dictionary offsets must not decrease");
     ends.addInt64(offsets[i] - offsets[0]);
   }
-  ends.finish();
-  fi.monoLoc = ends.blockLoc;
-  fi.monoMetaOff = ends.metaOff;
+  auto endOffsets = ends.finish(*w->pw, std::move(endsOut));
+  field_parts::Slice endRanks;
+  if (n != 1) {
+    auto ranksOut = w->pw->getOutputStream();
+    MonoWriter ranks(pool, *ranksOut);
+    ranks.addInt64(n);
+    endRanks = ranks.finish(*w->pw, std::move(ranksOut));
+  }
+  auto presence = PresenceWriter::write(pool, *w->pw, SpaceOrdinal::ROOT, 1,
+      [&](auto&& accept) { accept(0); });
+  field_parts::BytesColumn column{values, endOffsets};
+  fi.setColumn(WrittenColumn{column, n, presence, endRanks, {}, {}});
 }
 
 // The merged doc of source doc d (-1: deleted).
@@ -2888,7 +3770,7 @@ inline int32_t mapDoc(const int32_t* map, int32_t base, int32_t d) {
 }
 
 // A source column's docs and values, remapped (ords through ordMap when given) and appended.
-void appendColumn(PostingsReader& pr, const SegFieldInfo& info, const int32_t* map, int32_t base,
+void appendColumn(PostingsReader& pr, const DecodedFieldRecord& info, const int32_t* map, int32_t base,
                   const int64_t* ordMap, bool multiOut, std::vector<int32_t>& docs,
                   std::vector<int32_t>& counts, std::vector<int64_t>& values) {
   IntColReader col(pr, info);
@@ -2929,10 +3811,12 @@ struct DictView {
 std::optional<DictView> openDict(PostingsReader& pr, std::string_view name) {
   auto info = findField(pr, name);
   if (!info) return std::nullopt;
+  const auto* column = info->bytesColumn();
+  if (!column || !column->endOffsets) return std::nullopt;
   DictView d;
   d.count = info->numValues;
-  d.bytes = pr.getInputStreamSeek(info->columnLoc).ptr();
-  d.ends = std::make_unique<MonoReader>(pr, info->monoLoc, info->monoMetaOff, info->numValues);
+  d.bytes = pr.core().slice(column->values).data();
+  d.ends = std::make_unique<MonoReader>(pr.core(), column->endOffsets, info->numValues, info->name);
   return d;
 }
 
@@ -3035,7 +3919,7 @@ int32_t lxl_writer_sorted_merge(lxl_writer* w, const char* column, int32_t colum
                                 const int32_t* const* doc_maps, int32_t multi, int64_t* stats) {
   return guarded([&] {
     struct Src {
-      std::optional<SegFieldInfo> col;
+      const DecodedFieldRecord* col = nullptr;
       std::optional<DictView> dict;
       std::vector<int64_t> ordMap;  // source ord -> merged ord (-1: no live doc uses it)
       std::vector<uint8_t> live;    // per source ord, whether a live doc uses it
@@ -3049,7 +3933,7 @@ int32_t lxl_writer_sorted_merge(lxl_writer* w, const char* column, int32_t colum
       s.col = findField(pr, columns[i]);
       s.dict = openDict(pr, dicts[i]);
       if (!s.col || !s.dict) {
-        s.col.reset();
+        s.col = nullptr;
         continue;
       }
       // terms used by live docs (all of them without deletions)
@@ -3134,12 +4018,12 @@ int32_t lxl_writer_points_merge(lxl_writer* w, const char* name, int32_t name_le
     std::vector<PointRec> pts;
     std::vector<int64_t> vals;
     std::vector<uint32_t> ids, scratch;
-    int32_t maxDoc = w->pw->getMaxDoc();
+    int32_t maxDoc = w->pw->getMaxDoc(SpaceOrdinal::ROOT);
     std::vector<uint64_t> withPoints((size_t)(maxDoc + 63) / 64);
     for (int32_t i = 0; i < n; i++) {
       if (sources[i] == nullptr || fields[i] == nullptr) continue;
       auto info = findField(*sources[i]->postings, fields[i]);
-      if (!info || info->pointsMetaOff == 0) continue;
+      if (!info || info->points() == nullptr) continue;
       PointsReader in(*sources[i]->postings, *info);
       size_t m = in.maxPointsPerLeaf();
       vals.resize(m);
@@ -3179,7 +4063,7 @@ int32_t lxl_writer_stored_merge(lxl_writer* w, int32_t n, lxl_reader* const* sou
     for (int32_t i = 0; i < n; i++) {
       if (sources[i] == nullptr) continue;  // nothing stored: the writer pads its docs
       PostingsReader& pr = *sources[i]->postings;
-      const PostingsReader::Field* info = pr.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+      const DecodedFieldRecord* info = pr.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
       if (info == nullptr) continue;
       StoredFieldsReader in(pr, *info);
       // source field (by local id) -> target name; identity when the caller's ids are unchanged
@@ -3231,9 +4115,11 @@ lxl_dict* lxl_dict_new(lxl_reader* r, const char* name, int32_t name_len, int64_
     auto info = findField(*r->postings, std::string_view(name, (size_t)name_len));
     if (!info) throw std::runtime_error("lxl: no such dictionary");
     auto d = std::make_unique<lxl_dict>();
+    const auto* column = info->bytesColumn();
+    if (!column || !column->endOffsets) throw std::runtime_error("lxl: dictionary has no bytes");
     d->count = info->numValues;
-    d->bytes = r->postings->getInputStreamSeek(info->columnLoc).ptr();
-    d->ends = std::make_unique<MonoReader>(*r->postings, info->monoLoc, info->monoMetaOff, info->numValues);
+    d->bytes = r->postings->core().slice(column->values).data();
+    d->ends = std::make_unique<MonoReader>(r->postings->core(), column->endOffsets, info->numValues, info->name);
     *count = d->count;
     return d.release();
   });
@@ -3253,7 +4139,7 @@ int32_t lxl_dict_lookup(lxl_dict* d, int64_t ord, uint8_t* out, int32_t cap) {
 
 lxl_stored* lxl_stored_new(lxl_reader* r) {
   return guardedPtr<lxl_stored>([&]() -> lxl_stored* {
-    const PostingsReader::Field* info = r->postings->fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+    const DecodedFieldRecord* info = r->postings->fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
     if (info == nullptr) throw std::runtime_error("lxl: no stored values in this segment");
     auto s = std::make_unique<lxl_stored>();
     s->sf = std::make_unique<StoredFieldsReader>(*r->postings, *info);
@@ -3375,12 +4261,14 @@ int32_t lxl_numeric_layout(lxl_reader* r, const char* name, int32_t name_len, in
     if (!info) throw std::runtime_error("lxl: no such numeric column");
     IntColReader col(*r->postings, *info);
     if (col.multiValued()) return 0;
-    InputStream is = r->postings->getInputStreamSeek(info->columnLoc);
-    const char* blocks = is.ptr();
-    out[0] = (int64_t)(uintptr_t)blocks;
-    out[1] = (int64_t)info->columnMetaOff;
+    const auto* number = info->numberColumn();
+    if (!number) throw std::runtime_error("lxl: numeric field has no column");
+    auto blocks = r->postings->core().slice(number->blocks());
+    auto index = r->postings->core().slice(number->index());
+    out[0] = (int64_t)(uintptr_t)blocks.data();
+    out[1] = (int64_t)(index.data() - blocks.data());
     out[2] = col.numValues();
-    out[3] = col.denseDocsWithValue() ? 1 : 0;
+    out[3] = col.docsReader().allRows() ? 1 : 0;
     return 1;
   });
 }
@@ -3456,17 +4344,6 @@ int32_t gatherNumeric(lxl_numeric* c, int32_t target, int32_t cap, int32_t* docs
 
 }  // namespace
 
-// Sortable int64 key of a column value: raw longs (ints, longs, dates, ordinals), or float/double
-// bits mapped so that signed comparison follows Float.compare / Double.compare.
-static inline int64_t sortKey(int32_t kind, int64_t v) {
-  if (kind == LXL_SORT_FLOAT_BITS) {
-    int32_t bits = (int32_t)v;
-    return (int64_t)(bits ^ ((bits >> 31) & 0x7fffffff));
-  }
-  if (kind == LXL_SORT_DOUBLE_BITS) return v ^ ((v >> 63) & 0x7fffffffffffffffLL);
-  return v;
-}
-
 // The best sort key any value of a column block can have (its zone's max, or min when ascending),
 // or nullopt when the zone cannot bound keys (float/double bits with negative values, whose raw
 // order is not numeric order).
@@ -3485,12 +4362,13 @@ class ColumnTopK {
   int32_t kind;
   int32_t k;
   bool reverse;
+  bool dense;
   int64_t missing;
   // As the heap's "less", the heap's top is the worst kept, and sort_heap yields best first.
   std::vector<std::pair<int64_t, int32_t>> heap;
   int32_t cur = -1;
-  // zone pruning: once k docs are kept, a block whose best key cannot beat the worst kept is skipped
-  int64_t zoneBlock = -1;
+  // zone pruning: once k docs are kept, a leaf/block whose best key cannot beat the worst kept is skipped
+  int64_t zoneIdx = -1;
   std::optional<int64_t> zoneBest;
 
   // before(a, b): a ranks before b
@@ -3504,7 +4382,12 @@ class ColumnTopK {
 
 public:
   ColumnTopK(IntColReader* col, int32_t kind, int32_t k, bool reverse, int64_t missing)
-      : col(col), kind(kind), k(k), reverse(reverse), missing(missing) {
+      : col(col),
+        kind(kind),
+        k(k),
+        reverse(reverse),
+        dense(col != nullptr && col->leafBounded() && col->leafMeta().numLeafZones() > 0),
+        missing(missing) {
     if (col != nullptr) it.emplace(*col);
     heap.reserve((size_t)k);
   }
@@ -3512,13 +4395,23 @@ public:
   void offer(int32_t d) {
     bool full = (int32_t)heap.size() == k;
     int64_t key = missing;
-    if (it) {
+    if (dense) {
+      if (full) {
+        int64_t leaf = (int64_t)d / (int64_t)NumColumnFormat::LEAF_ZONE_SIZE;
+        if (leaf != zoneIdx) {
+          zoneIdx = leaf;
+          zoneBest = blockBest(col->leafMeta().leafZone(leaf), kind, reverse);
+        }
+        if (zoneBest && !betterKey(*zoneBest, heap.front().first)) return;
+      }
+      key = sortKey(kind, it->values().valueAt(d));
+    } else if (it) {
       if (cur < d) cur = it->advance(d);
       if (cur == d) {
         if (full) {
           int64_t block = it->rank() / (int64_t)IntColReader::BLOCK_SIZE;
-          if (block != zoneBlock) {
-            zoneBlock = block;
+          if (block != zoneIdx) {
+            zoneIdx = block;
             zoneBest = blockBest(col->blockZone(block), kind, reverse);
           }
           if (zoneBest && !betterKey(*zoneBest, heap.front().first)) return;
@@ -3540,6 +4433,31 @@ public:
     }
   }
 
+  void offerWindow(const int32_t* docs, int32_t n) {
+    if (!dense) {
+      for (int32_t j = 0; j < n; j++) offer(docs[j]);
+      return;
+    }
+    int32_t j = 0;
+    while (j < n) {
+      if ((int32_t)heap.size() == k) {
+        int64_t leaf = (int64_t)docs[j] / (int64_t)NumColumnFormat::LEAF_ZONE_SIZE;
+        if (leaf != zoneIdx) {
+          zoneIdx = leaf;
+          zoneBest = blockBest(col->leafMeta().leafZone(leaf), kind, reverse);
+        }
+        if (zoneBest && !betterKey(*zoneBest, heap.front().first)) {
+          int32_t nextLeafDoc = (int32_t)((leaf + 1) * (int64_t)NumColumnFormat::LEAF_ZONE_SIZE);
+          j++;
+          while (j < n && docs[j] < nextLeafDoc) j++;
+          continue;
+        }
+      }
+      offer(docs[j]);
+      j++;
+    }
+  }
+
   // Writes the kept docs best first; returns how many.
   int32_t finish(int32_t* docs_out, int64_t* keys_out) {
     std::sort_heap(heap.begin(), heap.end(), [this](const auto& a, const auto& b) { return before(a, b); });
@@ -3550,6 +4468,225 @@ public:
     return (int32_t)heap.size();
   }
 };
+
+static inline bool canUseLeafOrder(const IntColReader& col, int32_t kind) {
+  const auto& meta = col.leafMeta();
+  if (col.numValues() <= 0 || meta.numLeafZones() <= 0) return false;
+  if (kind == LXL_SORT_LONG) return true;
+  // Float/double raw IEEE bits match numeric sortKey order iff all values are non-negative.
+  return meta.leafZone(meta.leafByMinAscending(0)).min >= 0;
+}
+
+static int32_t firstKDocs(const uint64_t* matches, int32_t max_doc, int32_t k, int64_t key, int32_t* docs_out,
+                          int64_t* keys_out) {
+  int32_t out = 0;
+  if (matches == nullptr) {
+    int32_t n = std::min(k, max_doc);
+    for (int32_t d = 0; d < n; d++) {
+      docs_out[d] = d;
+      keys_out[d] = key;
+    }
+    return n;
+  }
+  size_t words = FixedBitSet::sizeInWords(max_doc);
+  for (size_t w = 0; w < words && out < k; w++) {
+    uint64_t word = matches[w];
+    while (word != 0 && out < k) {
+      int32_t d = (int32_t)(w << 6) + std::countr_zero(word);
+      word &= word - 1;
+      if (d >= max_doc) return out;
+      docs_out[out] = d;
+      keys_out[out] = key;
+      out++;
+    }
+  }
+  return out;
+}
+
+// Bound-order leaf top-k over a single-valued numeric column for a segment where `matches`
+// (nullptr = all [0, max_doc)) marks the eligible docs. Visits persisted LeafMeta visit orders
+// (leafByMinAscending / leafByMaxDescending) best-bound-first so full-segment sorts touch only the
+// winning 512-value leaves instead of scanning every doc.
+static int32_t columnTopKBoundOrder(IntColReader& col, int32_t kind, const uint64_t* matches, int32_t max_doc,
+                                    int32_t k, bool reverse, int64_t missing, int32_t* docs_out, int64_t* keys_out) {
+  assert(!col.multiValued());
+  assert(canUseLeafOrder(col, kind));
+  const auto& meta = col.leafMeta();
+  const int64_t numLeaves = meta.numLeafZones();
+  const int64_t numValues = col.numValues();
+  const bool dense = col.docsReader().allRows();
+  const screaming::BitSet* docsBits = dense ? nullptr : col.docsReader().bitset();
+
+  auto before = [reverse](const std::pair<int64_t, int32_t>& a, const std::pair<int64_t, int32_t>& b) {
+    if (a.first != b.first) return reverse ? a.first > b.first : a.first < b.first;
+    return a.second < b.second;
+  };
+  auto betterKey = [reverse](int64_t a, int64_t b) { return reverse ? a > b : a < b; };
+
+  std::vector<std::pair<int64_t, int32_t>> heap;
+  heap.reserve((size_t)k);
+
+  auto offer = [&](int64_t key, int32_t doc) {
+    std::pair<int64_t, int32_t> e{key, doc};
+    if ((int32_t)heap.size() < k) {
+      heap.push_back(e);
+      std::push_heap(heap.begin(), heap.end(), before);
+    } else if (before(e, heap.front())) {
+      std::pop_heap(heap.begin(), heap.end(), before);
+      heap.back() = e;
+      std::push_heap(heap.begin(), heap.end(), before);
+    }
+  };
+
+  auto hasMatchInRange = [matches](int32_t docStart, int32_t docEnd) -> bool {
+    if (matches == nullptr) return true;
+    int32_t w0 = docStart >> 6;
+    int32_t wEnd = (docEnd - 1) >> 6;
+    for (int32_t w = w0; w <= wEnd; w++) {
+      uint64_t word = matches[w];
+      if (w == w0 && (docStart & 63) != 0) word &= (~0ULL << (docStart & 63));
+      if (w == wEnd && (docEnd & 63) != 0) word &= ((1ULL << (docEnd & 63)) - 1);
+      if (word != 0) return true;
+    }
+    return false;
+  };
+
+  int64_t decoded[NumColumn::BULK_SIZE];
+  constexpr int64_t LEAF_SZ = NumColumnFormat::LEAF_ZONE_SIZE;
+
+  for (int64_t rank = 0; rank < numLeaves; rank++) {
+    uint32_t leaf = reverse ? meta.leafByMaxDescending(rank) : meta.leafByMinAscending(rank);
+    NumBlockZone z = meta.leafZone(leaf);
+    int64_t leafBest = sortKey(kind, reverse ? z.max : z.min);
+    int64_t rankStart = (int64_t)leaf * LEAF_SZ;
+    int64_t rankEnd = std::min(rankStart + LEAF_SZ, numValues);
+
+    if ((int32_t)heap.size() == k) {
+      int64_t worstKey = heap.front().first;
+      if (betterKey(worstKey, leafBest)) break;  // monotonic visit order: no remaining leaf can compete
+      if (leafBest == worstKey) {
+        // Ties in leafVisitOrder are ordered by ascending leaf (hence ascending doc IDs).
+        if (dense) {
+          if ((int32_t)rankStart >= heap.front().second) break;
+        } else {
+          if (rankStart >= (int64_t)heap.front().second) break;
+          if (docsBits != nullptr && docsBits->select((int32_t)rankStart) >= heap.front().second) break;
+        }
+      }
+    }
+
+    if (dense) {
+      int32_t docStart = (int32_t)rankStart;
+      int32_t docEnd = (int32_t)std::min<int64_t>(rankEnd, max_doc);
+      if (docStart >= docEnd) continue;
+      if (!hasMatchInRange(docStart, docEnd)) continue;
+
+      for (int32_t fStart = docStart; fStart < docEnd;) {
+        uint32_t count = 0;
+        int64_t base = col.decodeValueSubBlock(fStart, decoded, count);
+        int32_t off = (int32_t)(fStart - base);
+        int32_t n = std::min<int32_t>(docEnd - fStart, (int32_t)count - off);
+        if (n <= 0) break;
+        if (matches == nullptr) {
+          for (int32_t j = 0; j < n; j++) {
+            int64_t key = sortKey(kind, decoded[off + j]);
+            if ((int32_t)heap.size() < k || betterKey(key, heap.front().first) ||
+                (key == heap.front().first && (fStart + j) < heap.front().second)) {
+              offer(key, fStart + j);
+            }
+          }
+        } else {
+          int32_t lim = fStart + n;
+          int32_t w0 = fStart >> 6;
+          int32_t wEnd = (lim - 1) >> 6;
+          for (int32_t w = w0; w <= wEnd; w++) {
+            uint64_t word = matches[w];
+            if (w == w0 && (fStart & 63) != 0) word &= (~0ULL << (fStart & 63));
+            if (w == wEnd && (lim & 63) != 0) word &= ((1ULL << (lim & 63)) - 1);
+            while (word != 0) {
+              int32_t d = (w << 6) + std::countr_zero(word);
+              word &= word - 1;
+              int64_t key = sortKey(kind, decoded[off + (d - fStart)]);
+              if ((int32_t)heap.size() < k || betterKey(key, heap.front().first) ||
+                  (key == heap.front().first && d < heap.front().second)) {
+                offer(key, d);
+              }
+            }
+          }
+        }
+        fStart += n;
+      }
+    } else if (docsBits != nullptr) {
+      int32_t firstDoc = docsBits->select((int32_t)rankStart);
+      if (firstDoc >= max_doc) continue;
+      auto docIt = col.docsReader().bitmapIterator();
+      int32_t d = docIt.advance(firstDoc);
+      for (int64_t fStart = rankStart; fStart < rankEnd && d < max_doc;) {
+        uint32_t count = 0;
+        int64_t base = col.decodeValueSubBlock(fStart, decoded, count);
+        int32_t off = (int32_t)(fStart - base);
+        int32_t n = (int32_t)std::min<int64_t>(rankEnd - fStart, (int64_t)count - off);
+        if (n <= 0) break;
+        for (int32_t j = 0; j < n && d < max_doc; j++) {
+          if (matches == nullptr || ((matches[d >> 6] >> (d & 63)) & 1ULL) != 0) {
+            int64_t key = sortKey(kind, decoded[off + j]);
+            if ((int32_t)heap.size() < k || betterKey(key, heap.front().first) ||
+                (key == heap.front().first && d < heap.front().second)) {
+              offer(key, d);
+            }
+          }
+          d = docIt.next();
+        }
+        fStart += n;
+      }
+    }
+  }
+
+  // Handle missing docs (only possible when !dense) if missing_key can enter top k.
+  if (!dense && ((int32_t)heap.size() < k || !betterKey(heap.front().first, missing))) {
+    auto docIt = col.docsReader().bitmapIterator();
+    int32_t nextPresent = docsBits != nullptr ? docIt.next() : max_doc;
+    int32_t missingOffered = 0;
+    int32_t d = 0;
+    while (d < max_doc && missingOffered < k) {
+      if ((int32_t)heap.size() == k) {
+        if (betterKey(heap.front().first, missing)) break;
+        if (heap.front().first == missing && d >= heap.front().second) break;
+      }
+      if (matches != nullptr) {
+        int32_t w = d >> 6;
+        uint64_t word = matches[w] & (~0ULL << (d & 63));
+        while (word == 0) {
+          w++;
+          if ((w << 6) >= max_doc) {
+            d = max_doc;
+            break;
+          }
+          word = matches[w];
+        }
+        if (d >= max_doc) break;
+        d = (w << 6) + std::countr_zero(word);
+        if (d >= max_doc) break;
+      }
+      if (nextPresent < d) nextPresent = docIt.advance(d);
+      if (nextPresent == d) {
+        nextPresent = docIt.next();
+        d++;
+        continue;
+      }
+      offer(missing, d);
+      missingOffered++;
+      d++;
+    }
+  }
+
+  std::sort_heap(heap.begin(), heap.end(), before);
+  for (size_t i = 0; i < heap.size(); i++) {
+    keys_out[i] = heap[i].first;
+    docs_out[i] = heap[i].second;
+  }
+  return (int32_t)heap.size();
+}
 
 template <typename It>
 static int32_t columnTopK(IntColReader& col, int32_t kind, const uint64_t* matches, int32_t max_doc, int32_t k,
@@ -3712,6 +4849,9 @@ int32_t lxl_column_top_k(lxl_reader* r, const char* name, int32_t name_len, int3
       return columnTopK<IntColReader::SparseIterator>(col, kind, matches, max_doc, k, reverse != 0, missing_key,
                                                      docs_out, keys_out);
     }
+    if (canUseLeafOrder(col, kind)) {
+      return columnTopKBoundOrder(col, kind, matches, max_doc, k, reverse != 0, missing_key, docs_out, keys_out);
+    }
     return columnTopK<IntColReader::BulkIterator>(col, kind, matches, max_doc, k, reverse != 0, missing_key, docs_out,
                                                  keys_out);
   });
@@ -3764,10 +4904,10 @@ int32_t lxl_multi_top_k_sorted(lxl_multi* m, const uint8_t* query, int64_t query
       seg_counts[i] = 0;
       if (live[i] != nullptr && num_live[i] == 0) continue;
       Segment& seg = call.segments[i];
-      auto* supplier = w->scorerSupplier(prepared.pool, seg);
-      if (supplier == nullptr) continue;
       int32_t maxDoc = seg.maxDoc();
-      DocSet* filter = call.filterOf(i);
+      if (maxDoc == 0) continue;
+      int64_t constant = constantCountOf(*w, seg, prepared.pool);
+      if (constant == 0) continue;
       std::optional<IntColReader> col;
       if (sort_stores[i] != nullptr) {
         auto info = findField(*sort_stores[i]->postings, std::string_view(sort_cols[i]));
@@ -3775,6 +4915,39 @@ int32_t lxl_multi_top_k_sorted(lxl_multi* m, const uint8_t* query, int64_t query
         col.emplace(*sort_stores[i]->postings, *info);
         if (col->multiValued()) throw std::invalid_argument("lxl: sorting needs a single-valued column");
       }
+      int32_t* segDocs = docs_out + i * (size_t)k;
+      int64_t* segKeys = keys_out + i * (size_t)k;
+      if (constant == maxDoc) {
+        // Every doc in [0, maxDoc) matches the query; live[i] (if any) is the exact match set.
+        count += live[i] != nullptr ? (int64_t)num_live[i] : (int64_t)maxDoc;
+        if (!col || col->numValues() == 0) {
+          seg_counts[i] = firstKDocs(live[i], maxDoc, k, missing_key, segDocs, segKeys);
+          continue;
+        }
+        if (live[i] != nullptr && (int64_t)num_live[i] * 32 < maxDoc) {
+          seg_counts[i] = columnTopK<IntColReader::SparseIterator>(*col, kind, live[i], maxDoc, k, reverse != 0,
+                                                                   missing_key, segDocs, segKeys);
+          continue;
+        }
+        if (canUseLeafOrder(*col, kind)) {
+          seg_counts[i] = columnTopKBoundOrder(*col, kind, live[i], maxDoc, k, reverse != 0, missing_key, segDocs,
+                                               segKeys);
+          continue;
+        }
+        // Fallback for negative float/double bits when all docs match.
+        if (live[i] != nullptr) {
+          seg_counts[i] = columnTopK<IntColReader::BulkIterator>(*col, kind, live[i], maxDoc, k, reverse != 0,
+                                                                 missing_key, segDocs, segKeys);
+        } else {
+          ColumnTopK<IntColReader::BulkIterator> top(&*col, kind, k, reverse != 0, missing_key);
+          for (int32_t d = 0; d < maxDoc; d++) top.offer(d);
+          seg_counts[i] = top.finish(segDocs, segKeys);
+        }
+        continue;
+      }
+      auto* supplier = w->scorerSupplier(prepared.pool, seg);
+      if (supplier == nullptr) continue;
+      DocSet* filter = call.filterOf(i);
       // each segment's matches go straight to its top k, as they are found: no match bits
       auto collect = [&](auto& top) {
         if (BulkScorer* bulk = bulkFor(prepared.pool, *supplier, Query::ExecutionUse::MATCH_WINDOWS)) {
@@ -3782,7 +4955,7 @@ int32_t lxl_multi_top_k_sorted(lxl_multi* m, const uint8_t* query, int64_t query
           while (cursor != PostingsReader::END && cursor < maxDoc) {
             ScoreWindow window;
             int32_t next = bulk->matchNextWindow(window, filter, cursor, maxDoc);
-            for (int32_t j = 0; j < window.size; j++) top.offer(window.docs[(size_t)j]);
+            top.offerWindow(window.docs.data(), window.size);
             count += window.size;
             if (next == PostingsReader::END) break;
             cursor = next;
@@ -3794,7 +4967,7 @@ int32_t lxl_multi_top_k_sorted(lxl_multi* m, const uint8_t* query, int64_t query
             count++;
           }
         }
-        return top.finish(docs_out + i * (size_t)k, keys_out + i * (size_t)k);
+        return top.finish(segDocs, segKeys);
       };
       IntColReader* c = col ? &*col : nullptr;
       // a few matches skip far between values: decode them one by one
@@ -3824,7 +4997,7 @@ void forEachMatch(IntColReader& col, const uint64_t* matches, int32_t max_doc, F
   thread_local std::vector<int64_t> tlVals;
   auto& vals = tlVals;  // one TLS lookup per call, not per doc
   size_t words = FixedBitSet::sizeInWords(max_doc);
-  if (!multi && col.docsWithValue() >= max_doc) {
+  if (!multi && col.docsWithField() >= max_doc) {
     // every doc has a value, so a doc's value rank is the doc itself: read values straight from
     // the decoded frames, without stepping the docs iterator
     auto& values = it.values();
@@ -3871,7 +5044,7 @@ void forEachListed(IntColReader& col, const int32_t* docs, int32_t n, int32_t ma
   int32_t cur = -1;
   thread_local std::vector<int64_t> tlVals;
   auto& vals = tlVals;  // one TLS lookup per call, not per doc
-  if (!multi && col.docsWithValue() >= max_doc) {
+  if (!multi && col.docsWithField() >= max_doc) {
     auto& values = it.values();
     for (int32_t i = 0; i < n; i++) {
       int32_t d = docs[i];
@@ -4026,9 +5199,11 @@ struct JoinDict {
   JoinDict(lxl_reader* r, const char* name) {
     auto info = findField(*r->postings, std::string_view(name));
     if (!info) throw std::runtime_error("lxl: no such dictionary");
+    const auto* column = info->bytesColumn();
+    if (!column || !column->endOffsets) throw std::runtime_error("lxl: dictionary has no bytes");
     count = info->numValues;
-    bytes = r->postings->getInputStreamSeek(info->columnLoc).ptr();
-    ends.emplace(*r->postings, info->monoLoc, info->monoMetaOff, info->numValues);
+    bytes = r->postings->core().slice(column->values).data();
+    ends.emplace(r->postings->core(), column->endOffsets, info->numValues, info->name);
   }
 
   std::string_view term(int64_t ord) const {
@@ -4224,7 +5399,7 @@ int32_t lxl_column_range_counts(lxl_reader* r, const char* name, int32_t name_le
 lxl_points* lxl_points_new(lxl_reader* r, const char* name, int32_t name_len, int64_t* info) {
   return guardedPtr<lxl_points>([&]() -> lxl_points* {
     auto fi = findField(*r->postings, std::string_view(name, (size_t)name_len));
-    if (!fi || fi->pointsMetaOff == 0) throw std::runtime_error("lxl: no such points field");
+    if (!fi || fi->points() == nullptr) throw std::runtime_error("lxl: no such points field");
     auto p = std::make_unique<lxl_points>();
     p->pts = std::make_unique<PointsReader>(*r->postings, *fi);
     info[0] = p->pts->leafCount();
@@ -4383,11 +5558,11 @@ int32_t lxl_writer_strings_postings(lxl_writer* w, int32_t ord) {
     std::vector<int32_t> byTerm(n);
     for (size_t i = 0; i < n; i++) byTerm[(size_t)fill[(size_t)sb.rank[(size_t)sb.vals[i]]]++] = sb.docs[i];
 
-    auto& fi = w->pw->addField(sb.name);
-    fi.type = FieldType::STRING;
-    fi.flags = FieldType::INDEX_DOCS;
+    auto& fi = w->pw->addField(SpaceOrdinal::ROOT, sb.name);
+    fi.header.type = FieldType::STRING;
+    fi.header.flags = FieldType::INDEX_DOCS;
     TextWriter tw(*w->pw);
-    tw.startField(&fi);
+    tw.startField(SpaceOrdinal::ROOT, fi);
     std::array<char, PackedTerm::MAX_BYTES> buf;
     for (size_t r = 0; r < numTerms; r++) {
       auto term = packTerm(buf, sb.terms[(size_t)sb.byRank[r]]);
@@ -4402,10 +5577,24 @@ int32_t lxl_writer_strings_postings(lxl_writer* w, int32_t ord) {
       }
       tw.endTerm(term);
     }
-    tw.endField();
+    auto terms = tw.endField();
     int32_t docCount = 0;
+    int32_t maxDoc = w->pw->getMaxDoc(SpaceOrdinal::ROOT);
+    std::vector<uint64_t> withDocs((size_t)(maxDoc + 63) / 64);
     for (size_t i = 0; i < n; i++) {
-      if (i == 0 || sb.docs[i] != sb.docs[i - 1]) docCount++;
+      int32_t d = sb.docs[i];
+      if (i != 0 && d == sb.docs[i - 1]) continue;
+      withDocs[(size_t)d >> 6] |= 1ULL << (d & 63);
+      docCount++;
+    }
+    if (docCount > 0) {
+      fi.setPostings(std::move(terms));
+      auto& pool = MemPool::threadLocal();
+      fi.setPresence(PresenceWriter::write(pool, *w->pw, SpaceOrdinal::ROOT, docCount, [&](auto&& accept) {
+        for (int32_t d = 0; d < maxDoc; d++) {
+          if (withDocs[(size_t)d >> 6] & (1ULL << (d & 63))) accept(d);
+        }
+      }));
     }
     return docCount;
   });
@@ -4478,15 +5667,14 @@ struct ValueCursor {
 
 template <typename It>
 struct ValueCursorOf final : ValueCursor {
-  SegFieldInfo info;
   IntColReader col;
   It it;
   int32_t cur = -1;
 
   bool dense;  // every doc has a value: a doc's value rank is the doc
 
-  ValueCursorOf(PostingsReader& pr, const SegFieldInfo& fi, int32_t maxDoc)
-      : info(fi), col(pr, info), it(col), dense(col.docsWithValue() >= maxDoc) {
+  ValueCursorOf(PostingsReader& pr, const DecodedFieldRecord& fi, int32_t maxDoc)
+      : col(pr, fi), it(col), dense(col.docsWithField() >= maxDoc) {
     if (col.multiValued()) throw std::invalid_argument("lxl: aggregations need a single-valued column");
   }
 

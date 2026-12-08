@@ -25,9 +25,17 @@ import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.ConstantScoreQuery;
+import org.apache.lucene.search.ConstantScoreWeight;
+import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Scorer;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.FixedBitSet;
 import org.luxir.lucene.LxlNative;
 
@@ -103,9 +111,152 @@ public final class LuxirSearch {
     try (Arena arena = Arena.ofConfined()) {
       Run r = run(searcher, query, filters, k, minExactCount, filter, filterCached, wantMatches, null,
           wantMatches && sparseMatches, arena);
-      if (r == null) return null;
-      return r.result(searcher, r.docs(), r.scores(), r.exact(), wantMatches, sparseMatches);
+      if (r != null) {
+        return r.result(searcher, r.docs(), r.scores(), r.exact(), wantMatches, sparseMatches);
+      }
     }
+    if (!wantMatches && filter == null && (filters == null || filters.isEmpty())) {
+      Result fast = tryConstantScoreIndexOrDvTopK(searcher, query, k);
+      if (fast != null) return fast;
+      return tryUniformTermTopK(searcher, query, k);
+    }
+    return null;
+  }
+
+  /**
+   * Fast path for standalone non-Luxir {@link TermQuery} queries (e.g. Lucene {@code StrField})
+   * where every match receives the exact same score (either wrapped in {@link ConstantScoreQuery},
+   * or indexed with {@link org.apache.lucene.index.IndexOptions#DOCS} and no norms) and the reader
+   * has no deletions: counts in O(1) via {@code docFreq}, then pulls only the first {@code k}
+   * matches in segment order.
+   */
+  private static Result tryUniformTermTopK(IndexSearcher searcher, Query query, int k) throws IOException {
+    if (searcher.getIndexReader().hasDeletions()) return null;
+    Query rewritten = searcher.rewrite(query);
+    Query q = rewritten;
+    boolean constScore = false;
+    while (true) {
+      if (q instanceof BoostQuery bq) {
+        q = bq.getQuery();
+      } else if (q instanceof ConstantScoreQuery csq) {
+        constScore = true;
+        q = csq.getQuery();
+      } else {
+        break;
+      }
+    }
+    if (!(q instanceof org.apache.lucene.search.TermQuery tq)) return null;
+    org.apache.lucene.index.Term term = tq.getTerm();
+    List<LeafReaderContext> leaves = searcher.getIndexReader().leaves();
+    int[] segCounts = new int[leaves.size()];
+    long total = 0;
+    for (int i = 0; i < leaves.size(); i++) {
+      LeafReader reader = leaves.get(i).reader();
+      if (!constScore) {
+        org.apache.lucene.index.FieldInfo fi = reader.getFieldInfos().fieldInfo(term.field());
+        if (fi != null && (fi.getIndexOptions() != org.apache.lucene.index.IndexOptions.DOCS || fi.hasNorms())) {
+          return null;
+        }
+      }
+      int c = reader.docFreq(term);
+      segCounts[i] = c;
+      total += c;
+    }
+    if (k <= 0 || total == 0) {
+      return new Result(new int[0], new float[0], total, true, null);
+    }
+    int want = (int) Math.min(k, total);
+    int[] docs = new int[want];
+    float[] scores = new float[want];
+    int got = 0;
+    Weight weight = searcher.createWeight(rewritten, ScoreMode.COMPLETE, 1f);
+    for (int i = 0; i < leaves.size() && got < want; i++) {
+      if (segCounts[i] == 0) continue;
+      LeafReaderContext ctx = leaves.get(i);
+      Scorer scorer = weight.scorer(ctx);
+      if (scorer == null) continue;
+      DocIdSetIterator it = scorer.iterator();
+      for (int doc = it.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS && got < want; doc = it.nextDoc()) {
+        docs[got] = ctx.docBase + doc;
+        scores[got] = scorer.score();
+        got++;
+      }
+    }
+    if (got != want) {
+      docs = Arrays.copyOf(docs, got);
+      scores = Arrays.copyOf(scores, got);
+    }
+    return new Result(docs, scores, total, true, null);
+  }
+
+  /**
+   * Fast path for standalone constant-score {@link IndexOrDocValuesQuery} queries (such as 2D
+   * {@code LatLonPoint} box, distance, and polygon queries) whose index weight provides an exact
+   * {@link Weight#count(LeafReaderContext)} shortcut: count each segment without decoding doc IDs
+   * for interior BKD subtrees, then pull only the first {@code k} matching docs in segment order
+   * via doc values (when dense) or the index scorer (when sparse).
+   */
+  private static Result tryConstantScoreIndexOrDvTopK(IndexSearcher searcher, Query query, int k)
+      throws IOException {
+    Query q = searcher.rewrite(query);
+    float boost = 1f;
+    boolean constScore = false;
+    while (true) {
+      if (q instanceof BoostQuery bq) {
+        if (!constScore) boost *= bq.getBoost();
+        q = bq.getQuery();
+      } else if (q instanceof ConstantScoreQuery csq) {
+        constScore = true;
+        q = csq.getQuery();
+      } else {
+        break;
+      }
+    }
+    if (!(q instanceof IndexOrDocValuesQuery iodv)) return null;
+    Weight indexWeight = iodv.getIndexQuery().createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES, boost);
+    if (!constScore && !(indexWeight instanceof ConstantScoreWeight)) return null;
+    List<LeafReaderContext> leaves = searcher.getIndexReader().leaves();
+    int[] segCounts = new int[leaves.size()];
+    long total = 0;
+    for (int i = 0; i < leaves.size(); i++) {
+      int c = indexWeight.count(leaves.get(i));
+      if (c < 0) return null;
+      segCounts[i] = c;
+      total += c;
+    }
+    if (k <= 0 || total == 0) {
+      return new Result(new int[0], new float[0], total, true, null);
+    }
+    int want = (int) Math.min(k, total);
+    int[] docs = new int[want];
+    float[] scores = new float[want];
+    int got = 0;
+    Weight dvWeight = null;
+    for (int i = 0; i < leaves.size() && got < want; i++) {
+      if (segCounts[i] == 0) continue;
+      LeafReaderContext ctx = leaves.get(i);
+      Scorer scorer;
+      if (segCounts[i] >= Math.max(1, ctx.reader().maxDoc() / 1024)) {
+        if (dvWeight == null) {
+          dvWeight = iodv.getRandomAccessQuery().createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES, boost);
+        }
+        scorer = dvWeight.scorer(ctx);
+      } else {
+        scorer = indexWeight.scorer(ctx);
+      }
+      if (scorer == null) continue;
+      DocIdSetIterator it = scorer.iterator();
+      for (int doc = it.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS && got < want; doc = it.nextDoc()) {
+        docs[got] = ctx.docBase + doc;
+        scores[got] = boost;
+        got++;
+      }
+    }
+    if (got != want) {
+      docs = Arrays.copyOf(docs, got);
+      scores = Arrays.copyOf(scores, got);
+    }
+    return new Result(docs, scores, total, true, null);
   }
 
   /**
