@@ -126,7 +126,10 @@ def _flatten(value, prefix, out):
         return
     if prefix == "date" and isinstance(value, str) and value and value[-1] not in "Zz" and "+" not in value:
         value = value + "Z"
-    if prefix == "timestamp" and isinstance(value, str) and " " in value and "T" not in value:
+    # NYC taxi datetimes are "yyyy-MM-dd HH:mm:ss", the same shape as an HTTP-log
+    # timestamp. Solr pdate needs the T and a trailing Z. Elasticsearch keeps
+    # the original text and parses it with the mapping format.
+    if prefix in ("timestamp", "pickup_datetime", "dropoff_datetime") and isinstance(value, str) and " " in value and "T" not in value:
         value = value.replace(" ", "T", 1)
         if value[-1] not in "Zz" and "+" not in value:
             value = value + "Z"
@@ -311,6 +314,80 @@ def translate_geopoint_job(raw, id_start):
     built = _geopoint_json_bytes(raw, id_start)
     if built is None:
         _index, docs = _geopoint_bulk_fast(raw, id_start=id_start)
+        return _json_dumps(docs), len(docs)
+    body, count = built
+    return bytes(body), count
+
+
+def _nyc_json_bytes(raw, id_start):
+    """Solr JSON bytes for a flat NYC taxi bulk.
+
+    Inserts ``id``, rewrites the two datetimes to Solr ``pdate`` form, and
+    turns ``[lon, lat]`` into ``"lat,lon"``. Returns None when any source line
+    is not that flat shape, so ``bulk_docs`` still handles it. The documents
+    match ``solr_doc`` for this corpus.
+    """
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    lines = raw.splitlines()
+    out = []
+    doc_id = id_start
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        i += 1
+        if not line or not line.strip():
+            continue
+        if i >= n:
+            return None
+        src = lines[i]
+        i += 1
+        # A nested object, a null, or an id already on the document is the
+        # general translator's job. Taxi lines are one flat object.
+        if src.count(b"{") != 1 or b": null" in src or b":null" in src or b'"id":' in src or b'"geonameid"' in src:
+            return None
+        if src.count(b"[") > src.count(b"_location"):
+            return None
+        doc = _json_loads(src)
+        if type(doc) is not dict:
+            return None
+        for key in ("pickup_datetime", "dropoff_datetime"):
+            value = doc.get(key)
+            if value is None:
+                continue
+            if type(value) is not str:
+                return None
+            if " " in value and "T" not in value:
+                value = value.replace(" ", "T", 1)
+                if value[-1] not in "Zz" and "+" not in value:
+                    value += "Z"
+                doc[key] = value
+        for key in ("pickup_location", "dropoff_location"):
+            value = doc.get(key)
+            if value is None:
+                continue
+            if (
+                type(value) is not list
+                or len(value) != 2
+                or type(value[0]) not in (int, float)
+                or type(value[1]) not in (int, float)
+            ):
+                return None
+            doc[key] = "%s,%s" % (value[1], value[0])
+        doc["id"] = str(doc_id)
+        out.append(doc)
+        doc_id += 1
+    if not out:
+        return None
+    return _json_dumps(out), len(out)
+
+
+def translate_nyc_job(raw, id_start):
+    """Process-pool entry. Returns Solr JSON bytes and the doc count."""
+    built = _nyc_json_bytes(raw, id_start)
+    if built is None:
+        _index, docs = bulk_docs(raw, id_start=id_start, index_hint="nyc_taxis")
         return _json_dumps(docs), len(docs)
     body, count = built
     return bytes(body), count
@@ -547,11 +624,100 @@ class Adapter(BaseHTTPRequestHandler):
     # None when --backend es.
     translate_pool = None
     translate_workers = 0
+    # Per Rally client (one keep-alive thread): time spent rewriting ES bulks
+    # into Solr JSON, and time spent waiting for the Solr update. Rally's
+    # index-append clock includes both. A direct Solr client would pay only
+    # the second. Reported on refresh. See results/adapter-translation-*.md.
+    accounts_lock = threading.Lock()
+    accounts_generation = 0
+    accounts = []
     # Geopoint bytes are built in this pool. Spawn so the workers do not inherit
     # the listen socket. None when --backend es. A single in-process builder
     # left the other seven clients waiting and Solr mostly idle.
     geopoint_pool = None
     geopoint_workers = 0
+
+    @classmethod
+    def _reset_accounts(cls):
+        with cls.accounts_lock:
+            cls.accounts_generation += 1
+            cls.accounts = []
+
+    @classmethod
+    def _account_add(cls, translate_s, solr_s, docs):
+        gen = cls.accounts_generation
+        slot = getattr(cls._tls, "account", None)
+        if slot is None or slot["gen"] != gen:
+            slot = {
+                "gen": gen,
+                "bulks": 0,
+                "docs": 0,
+                "translate_s": 0.0,
+                "solr_s": 0.0,
+                "samples": [],
+            }
+            cls._tls.account = slot
+            with cls.accounts_lock:
+                if slot["gen"] == cls.accounts_generation:
+                    cls.accounts.append(slot)
+        slot["bulks"] += 1
+        slot["docs"] += int(docs)
+        slot["translate_s"] += translate_s
+        slot["solr_s"] += solr_s
+        slot["samples"].append((translate_s, solr_s))
+
+    @classmethod
+    def _account_report(cls, index):
+        with cls.accounts_lock:
+            rows = [
+                slot for slot in cls.accounts
+                if slot["gen"] == cls.accounts_generation and slot["bulks"]
+            ]
+
+        def pct(values, p):
+            if not values:
+                return 0.0
+            ordered = sorted(values)
+            idx = int(round((p / 100.0) * (len(ordered) - 1)))
+            return ordered[idx]
+
+        clients = []
+        all_translate = []
+        all_solr = []
+        for slot in rows:
+            translate = [sample[0] for sample in slot["samples"]]
+            solr = [sample[1] for sample in slot["samples"]]
+            all_translate.extend(translate)
+            all_solr.extend(solr)
+            clients.append({
+                "bulks": slot["bulks"],
+                "docs": slot["docs"],
+                "translate_s": round(slot["translate_s"], 6),
+                "solr_s": round(slot["solr_s"], 6),
+                "translate_p50_ms": round(pct(translate, 50) * 1000, 3),
+                "solr_p50_ms": round(pct(solr, 50) * 1000, 3),
+            })
+        clients.sort(key=lambda row: row["translate_s"] + row["solr_s"], reverse=True)
+        slowest = clients[0] if clients else None
+        event = {
+            "event": "translate-account",
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "index": index,
+            "clients": clients,
+            "slowest_client": slowest,
+            "translate_p50_ms": round(pct(all_translate, 50) * 1000, 3),
+            "translate_p99_ms": round(pct(all_translate, 99) * 1000, 3),
+            "solr_p50_ms": round(pct(all_solr, 50) * 1000, 3),
+        }
+        line = json.dumps(event, separators=(",", ":"))
+        print("TRANSLATE_ACCOUNT %s" % line, flush=True)
+        log_path = os.environ.get(
+            "ADAPTER_TRANSLATION_LOG",
+            "/data2/puneet/rally-comparison/logs/adapter-translation/account.jsonl",
+        )
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
 
     def do_GET(self):
         self._handle()
@@ -675,6 +841,7 @@ class Adapter(BaseHTTPRequestHandler):
             is_geopoint = b"osmgeopoints" in head or (
                 hint == "osmgeopoints" and b'"location"' in head
             )
+            t_translate = time.perf_counter()
             payload = None
             index = None
             ndocs = None
@@ -696,24 +863,51 @@ class Adapter(BaseHTTPRequestHandler):
                         payload, ndocs = built
                         Adapter.next_id += ndocs
                         index = "osmgeopoints"
+            if payload is None and hint == "nyc_taxis":
+                n = _source_line_count(raw)
+                if Adapter.translate_pool is not None:
+                    with Adapter.id_lock:
+                        id_start = Adapter.next_id
+                        Adapter.next_id += n
+                    payload, ndocs = Adapter.translate_pool.submit(
+                        translate_nyc_job, raw, id_start
+                    ).result()
+                    if ndocs != n:
+                        raise URLError("nyc bulk translated %s docs, reserved %s" % (ndocs, n))
+                    index = "nyc_taxis"
+                else:
+                    built = _nyc_json_bytes(raw, Adapter.next_id)
+                    if built is not None:
+                        payload, ndocs = built
+                        Adapter.next_id += ndocs
+                        index = "nyc_taxis"
             if payload is None:
                 index, docs = self._translate_bulk(raw)
                 ndocs = len(docs)
                 payload = docs
+            if not isinstance(payload, (bytes, bytearray)):
+                payload = _json_dumps(payload)
+            translate_s = time.perf_counter() - t_translate
             Adapter.current_index = index
             Adapter.bulk_count += 1
             if Adapter.bulk_count == 1 or Adapter.bulk_count % Adapter.bulk_log_every == 0:
                 print("bulk %s docs=%d n=%d" % (index, ndocs, Adapter.bulk_count), flush=True)
-            started = time.monotonic()
+            t_solr = time.perf_counter()
             # Rally index-append IDs are unique; skip Lucene delete-by-id per doc.
             self._solr_json("/%s/update" % index, payload, overwrite=False)
-            took = int((time.monotonic() - started) * 1000)
+            solr_s = time.perf_counter() - t_solr
+            Adapter._account_add(translate_s, solr_s, ndocs or 0)
+            took = int(solr_s * 1000)
             self._send(*es_ok({"took": took, "errors": False}))
             return True
         if path.endswith("/_refresh") or path == "/_refresh":
             print("refresh %s" % index, flush=True)
             self._solr_json("/%s/update" % index, {"commit": {}})
             self._send(*es_ok({"_shards": {"total": 1, "successful": 1, "failed": 0}}))
+            try:
+                Adapter._account_report(index)
+            except Exception as error:
+                print("TRANSLATE_ACCOUNT failed: %s" % error, flush=True)
             return True
         if path.endswith("/_forcemerge") or path == "/_forcemerge":
             # A full-corpus optimize takes minutes; Rally's client times out long
@@ -771,14 +965,16 @@ class Adapter(BaseHTTPRequestHandler):
             self._solr_admin("UNLOAD", core=index, deleteIndex="true", deleteDataDir="true", deleteInstanceDir="true", missing_ok=True)
             Adapter.next_id = 1
             Adapter.bulk_count = 0
+            Adapter._reset_accounts()
             self._send(*es_ok({"acknowledged": True}))
             return True
         if self.command == "PUT":
             self._solr_admin("UNLOAD", core=index, deleteIndex="true", deleteDataDir="true", deleteInstanceDir="true", missing_ok=True)
             Adapter.next_id = 1
             Adapter.bulk_count = 0
+            Adapter._reset_accounts()
             Adapter.current_index = index
-            self._solr_admin("CREATE", name=index, configSet={"geonames": "geonames", "osmgeopoints": "geopoint", "weather-data-2016": "noaa", "logs": "httplogs", "pmc": "pmc", "so": "so"}.get(index, "geonames"))
+            self._solr_admin("CREATE", name=index, configSet={"geonames": "geonames", "osmgeopoints": "geopoint", "weather-data-2016": "noaa", "logs": "httplogs", "pmc": "pmc", "so": "so", "nyc_taxis": "nyc_taxis"}.get(index, "geonames"))
             self._send(*es_ok({"acknowledged": True, "shards_acknowledged": True, "index": index}))
             return True
         return False
