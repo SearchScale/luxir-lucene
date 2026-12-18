@@ -78,6 +78,24 @@ Rows near 2 ms and about 3,000 ops/s are the adapter ceiling. That covers the Ge
 - Geopoint bounding box: Solr+Luxir 18.0 ms, Elasticsearch 30.7 ms, Solr 10.1.0 62.1 ms. Distance: Elasticsearch 12.8 ms, Solr+Luxir 13.4 ms, Solr 10.1.0 27.5 ms. Polygon: Elasticsearch 22.3 ms, Solr+Luxir 28.0 ms. Solr 10.1.0 returned HTTP 500. `LatLonPointSpatialField` rejects this track’s `JtsGeometry` with `UnsupportedOperationException`. Distance-sort: Solr 10.1.0 679 ms, Solr+Luxir 1,118 ms, Elasticsearch 2,542 ms.
 - HTTP logs at 32 GiB. `range`: Solr+Luxir 12.7 ms, Elasticsearch 157 ms, Solr 10.1.0 414 ms, 226,905,512 hits. `200s-in-range`: Solr 10.1.0 11.4 ms, Elasticsearch 13.7 ms, Solr+Luxir 37.3 ms, 991,488 hits. `asc_sort_timestamp`: Elasticsearch 20.1 ms, Solr+Luxir on the ceiling at 2.26 ms, Solr 10.1.0 1,767 ms. The other size and status sorts are on the ceiling for Elasticsearch and Solr+Luxir, and between 1.8 s and 2.4 s on Solr 10.1.0. All eleven totals match.
 
+## Official Solr with the security manager on, 18 December 2026
+
+The 17 December Solr column turned the security manager off. Solr’s own default is to turn it on, on JDK 22. On 18 December I ran that default for official Solr 10.1.0 only: the same binary, configsets, `ramBufferSizeMB` values, adapter, and Rally method, with `-Djava.security.manager` and the Solr security policy on every JVM. Indexing stayed at 8 GiB. HTTP logs queries used 32 GiB on the index built at 8 GiB. Each start confirmed the manager on the command line, and no segment name contained Luxir. Full rows are in the [18 December report](results/solr-10.1.0-sm-on-2026-12-18.md).
+
+| Corpus | Documents | Solr 10.1.0, SM on | 17 December, SM off |
+|---|---:|---:|---:|
+| Geonames | 11,396,503 | 180,026 | 206,736 |
+| PMC | 574,199 | 3,645 | 3,620 |
+| NOAA | 33,659,481 | 252,280 | 242,357 |
+| Geopoint | 60,844,404 | 972,159 | 1,112,520 |
+| StackOverflow | 36,062,278 | 124,289 | 123,318 |
+| HTTP logs | 247,249,096 | 507,956 | 505,387 |
+| NYC taxis | 165,346,692 | 343,322 | 333,880 |
+
+Docs/s, from the same append clock. Every race indexed the full corpus with a bulk error rate of 0. This is one pass on the day after the security-manager-off run, so the two columns are not a same-day pair and the gap is not established as a security-manager effect. Geonames and Geopoint were slower with the manager on (180,026 vs 206,736, and 972,159 vs 1,112,520). PMC, StackOverflow, HTTP logs, and NYC taxis stayed within about 3%. NOAA was faster with the manager on (252,280 vs 242,357). The 15 December on/off pair, run the same day in both orders, remains the within-day record, and on Geonames that record changed winner when the order was reversed.
+
+Sampled hit counts matched the 17 December Solr 10.1.0 counts on every operation, including the Geopoint totals that sit 1–3 documents under Elasticsearch. The polygon was again HTTP 500, `LatLonPointSpatialField` rejecting `JtsGeometry`. Query times kept the same shape. Geonames sorts were 76–113 ms. StackOverflow `sort-date` was 325 ms, against 296 ms with the manager off. The NYC amount range was 341 ms, against 329 ms. HTTP logs sorts at 32 GiB were 1.8–2.4 s.
+
 ## Earlier paired runs, 8 and 10 December
 
 Higher documents per second is better. The ratio is Solr+Luxir elapsed time divided by Elasticsearch elapsed time; below `1.00×` means Solr finished the append task sooner.
@@ -208,7 +226,7 @@ The text rerun added direct checks on PMC and StackOverflow. All three builds ag
 
 SearchBench is the published Luxir-versus-Lucene comparison: standalone Luxir against Elasticsearch and OpenSearch. The tables in this article are a separate experiment. Solr+Luxir was faster on some Rally workloads and slower on others. It led Elasticsearch on the three direct append tests, while stock Solr with SM off led both on that clock. The conclusions change with the request path and, for NOAA, with the point at which the timer stops. Those are useful results for choosing what to test next; they are not a ranking of the engines under identical mappings, durability, and result delivery.
 
-The 17 December same-day run is the three-engine Rally comparison to cite. Solr+Luxir leads the append on PMC, Geopoint, and StackOverflow. Elasticsearch leads on Geonames, NOAA, HTTP logs, and NYC taxis. Solr 10.1.0 with the security manager off is 1% ahead of tracker-off Solr+Luxir on HTTP logs, ahead of it on NYC taxis, and behind it on Geonames, PMC, NOAA, Geopoint, and StackOverflow. The 15 December 10.1.0 suite remains the security-manager on/off record. That suite is a different day from the Elasticsearch and Solr+Luxir arms, so it does not add a fourth arm to the same-day table. Neither table replaces the 14 December `main` snapshot, the direct-replay table, or a Luxir build on the 10.1.0 source.
+The 17 December same-day run is the three-engine Rally comparison to cite. Solr+Luxir leads the append on PMC, Geopoint, and StackOverflow. Elasticsearch leads on Geonames, NOAA, HTTP logs, and NYC taxis. Solr 10.1.0 with the security manager off is 1% ahead of tracker-off Solr+Luxir on HTTP logs, ahead of it on NYC taxis, and behind it on Geonames, PMC, NOAA, Geopoint, and StackOverflow. The 18 December run is the default Solr launch, security manager on, beside the 17 December manager-off column. It is the next day and one pass. Geonames and Geopoint were slower with the manager on; the other five corpora stayed close, and NOAA was faster. The 15 December 10.1.0 suite remains the within-day security-manager on/off record. That suite is a different day from the Elasticsearch and Solr+Luxir arms, so it does not add a fourth arm to the same-day table. Neither table replaces the 14 December `main` snapshot, the direct-replay table, or a Luxir build on the 10.1.0 source.
 
 ### Measurement sources
 
@@ -216,6 +234,7 @@ The 17 December same-day run is the three-engine Rally comparison to cite. Solr+
 - [SearchBench full-text: Luxir, Elasticsearch, and OpenSearch](https://yonik.com/bench/full-text/)
 - [SearchBench indexing: Luxir, Elasticsearch, and OpenSearch](https://yonik.com/bench/indexing/)
 - [Same-day Elasticsearch, Solr 10.1.0, and Solr+Luxir, 17 December 2026](results/same-day-three-arm-2026-12-17.md)
+- [Official Solr 10.1.0 with the security manager on, 18 December 2026](results/solr-10.1.0-sm-on-2026-12-18.md)
 - [Paired Elasticsearch and Solr+Luxir Rally results](results/same-day-2026-12-08.md)
 - [Measured adapter rewrite and Solr POST time](results/adapter-translation-2026-12-11.md)
 - [Official Apache Solr main: SM on/off indexing and commit times](results/apache-solr-main-2026-12-14.md)
