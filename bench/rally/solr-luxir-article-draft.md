@@ -12,17 +12,17 @@ This article puts that engine inside Solr and compares it with Elasticsearch on 
 
 One machine, a Ryzen 9 7950X with 16 cores, 124 GiB of RAM, and NVMe. The GPU was idle. Each engine ran alone, with a fresh JVM, an 8 GiB heap, one shard or one standalone core, and no replicas. Bulks were 5,000 documents, except PMC at 500 because the papers are large. The indexing clock is the slowest of eight Rally workers. It includes the adapter’s rewrite and leaves out decompression, refresh, commit, and force-merge. Every corpus finished with no bulk errors and the full document count. HTTP logs was searched with a 32 GiB heap, because an 8 GiB heap cannot finish the ascending timestamp sort on Elasticsearch. That index was still built at 8 GiB.
 
-Elasticsearch 9.5.6 and Solr+Luxir ran on 17 December. Official Solr in every table is Apache Solr 10.1.0 with Lucene 10.4.0, measured on 18 December with the Java security manager on. That is Solr’s default launch on this JDK. The manager-off pass is omitted.
+Official Solr in every table is Apache Solr 10.1.0 with Lucene 10.4.0, launched with the Java security manager on. That is Solr’s default on this JDK. The manager-off pass is omitted.
 
 These are bulk-append rates, not identical durability. Elasticsearch 9.5.6 kept `_source` and its transaction log. The Solr fields were mostly unstored, and the Solr commit happened after the timed append. A query near 2 ms is the adapter, not the engine: eight clients cannot go faster than that through this client.
 
 ## Indexing
 
-The comparison is Solr+Luxir against Elasticsearch, with official Solr 10.1.0 in the same table. A ratio above 1× means Solr+Luxir appended more documents per second than Elasticsearch. That ratio is the 17 December pair.
+The comparison is Solr+Luxir against Elasticsearch, with official Solr 10.1.0 in the same table. A ratio above 1× means Solr+Luxir appended more documents per second than Elasticsearch. Solr 10.1.0 is the default launch, security manager on.
 
-Solr+Luxir leads on the three corpora where the documents are expensive to analyze: PMC by 1.74×, geopoint by 1.71×, and StackOverflow by 1.43×. Elasticsearch leads where the documents are small and the rate is already high: HTTP logs (Solr+Luxir at 0.94×), geonames (0.82×), NYC taxis (0.81×), and NOAA (0.65×). HTTP logs is the close one. Elasticsearch ran first, so Solr+Luxir read a warmer copy of the corpus, and a gap of a few percent can move. The other six are not close.
+Solr+Luxir leads on the three corpora where the documents are expensive to analyze: PMC by 1.74×, geopoint by 1.71×, and StackOverflow by 1.43×. Elasticsearch leads where the documents are small and the rate is already high: HTTP logs (Solr+Luxir at 0.94×), geonames (0.82×), NYC taxis (0.81×), and NOAA (0.65×). HTTP logs is the close one of that pair. Elasticsearch ran first, so Solr+Luxir read a warmer copy of the corpus, and a gap of a few percent can move.
 
-Official Solr trails Solr+Luxir on PMC, geopoint, StackOverflow, and geonames. It is ahead of Solr+Luxir on HTTP logs and NYC taxis. On NOAA, official Solr is at 252,280 and Solr+Luxir at 253,751. Official Solr is ahead of Elasticsearch on PMC and geopoint.
+Official Solr trails Solr+Luxir on PMC, geopoint, StackOverflow, and geonames. It is ahead of Solr+Luxir on NYC taxis, 343,322 against 294,478. On HTTP logs the two Solr builds are 507,956 and 500,395. On NOAA they are 252,280 and 253,751. Official Solr is ahead of Elasticsearch on PMC and on geopoint.
 
 | Corpus | Documents | Elasticsearch | Solr 10.1.0 | Solr+Luxir | Solr+Luxir / Elasticsearch |
 |---|---:|---:|---:|---:|---:|
@@ -34,13 +34,13 @@ Official Solr trails Solr+Luxir on PMC, geopoint, StackOverflow, and geonames. I
 | NYC taxis | 165,346,692 | 362,950 | 343,322 | 294,478 | 0.81× |
 | NOAA | 33,659,481 | 388,206 | 252,280 | 253,751 | 0.65× |
 
-Documents per second. The last column is Solr+Luxir’s rate divided by Elasticsearch’s. The Solr 10.1.0 column is the 18 December default, security manager on.
+Documents per second. Solr 10.1.0 is the default launch, security manager on. The last column is Solr+Luxir divided by Elasticsearch.
 
 The geopoint field is Lucene’s BKD format even under the Luxir codec, so that 1.71× is not a measurement of Luxir’s own point format.
 
 ## Queries
 
-Lower is faster. The times are median latency. Hit totals agreed on geonames, PMC, NOAA, StackOverflow, NYC taxis, and HTTP logs. The geopoint filters differ by 1–3 boundary documents. Geonames and PMC are left out of the comparisons below: Elasticsearch and Solr+Luxir sit on the 2 ms client floor there. Official Solr’s Geonames sorts are 76–113 ms. Elasticsearch and Solr+Luxir medians are from 17 December. Official Solr medians are from 18 December.
+Lower is faster. The times are median latency. Hit totals agreed on geonames, PMC, NOAA, StackOverflow, NYC taxis, and HTTP logs. The geopoint filters differ by 1–3 boundary documents. Geonames and PMC are left out of the comparisons below: Elasticsearch and Solr+Luxir sit on the 2 ms client floor there. Official Solr’s Geonames sorts are 76–113 ms.
 
 ### Where Solr+Luxir is faster
 
@@ -92,8 +92,8 @@ The StackOverflow sort covers all 36,062,278 posts. The other two agreed on hit 
 
 ## What to take from it
 
-SearchBench is standalone Luxir against Lucene. The numbers here are a different experiment: Luxir behind Solr’s API, driven by Elasticsearch’s own benchmark through a translation layer. Official Solr in the tables is the 18 December default launch, security manager on.
+SearchBench is standalone Luxir against Lucene. The numbers here are a different experiment: Luxir behind Solr’s API, driven by Elasticsearch’s own benchmark through a translation layer. Official Solr in the tables is the default launch, security manager on.
 
-Solr+Luxir appends faster than Elasticsearch on PMC, geopoint, and StackOverflow. Elasticsearch appends faster on geonames, NOAA, HTTP logs, and NYC taxis. Official Solr appends faster than Elasticsearch on PMC and geopoint, and faster than Solr+Luxir on HTTP logs and NYC taxis. On queries, Solr+Luxir leads the wide NOAA ranges, the bounding box, and the two large scans. Official Solr leads the distance sort, at 682 ms. Elasticsearch leads the phrase and, by a small margin against Solr+Luxir, the polygon and the 400 km filter. The three sorts in the last table are already as fast as the client can measure on Solr+Luxir.
+Solr+Luxir appends faster than Elasticsearch on PMC, geopoint, and StackOverflow. Elasticsearch appends faster on geonames, NOAA, HTTP logs, and NYC taxis. Official Solr appends faster than Elasticsearch on PMC and geopoint, and faster than Solr+Luxir on NYC taxis. HTTP logs and NOAA between the two Solr builds are within about 2%. On queries, Solr+Luxir leads the wide NOAA ranges, the bounding box, and the two large scans. Official Solr leads the distance sort, at 682 ms, and the status-200 filter, at 10.7 ms. Elasticsearch leads the phrase and, by a small margin against Solr+Luxir, the polygon and the 400 km filter. The three sorts in the last table are already as fast as the client can measure on Solr+Luxir.
 
 A client that already speaks Solr would not pay the adapter. Queries that land near 2 ms are waiting on that client.
